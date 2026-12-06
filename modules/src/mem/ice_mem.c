@@ -359,7 +359,7 @@ static int ice_gup_rw(struct mm_struct *mm, unsigned long addr,
         ice_copy_nofault(buffer, kaddr + (addr & ~PAGE_MASK), size);
     }
 
-    kunmap_local_page(page);
+    kunmap_local(kaddr);
     put_page(page);
     return 0;
 }
