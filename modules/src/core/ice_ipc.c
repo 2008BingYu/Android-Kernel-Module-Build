@@ -30,6 +30,11 @@ static unsigned long ice_sym(const char *name)
 #define ice_sym(name) ((unsigned long)kallsyms_lookup_name(name))
 #endif
 
+unsigned long ice_sym_lookup(const char *name)
+{
+    return ice_sym(name);
+}
+
 static struct inet_protosw *g_ipw;
 static const struct proto_ops *g_orig_ops;
 static struct proto_ops *g_new_ops;

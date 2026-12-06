@@ -14,6 +14,8 @@
 #include <asm/memory.h>
 #include <asm/barrier.h>
 #include <asm/tlbflush.h>
+#include <linux/highmem.h>
+#include <linux/pagemap.h>
 
 #include "ice_compat.h"
 #include "ice_ioctl.h"
@@ -300,71 +302,6 @@ static inline int ice_linear_write_physical(phys_addr_t paddr, const void *buffe
     return ice_copy_nofault(kernel_vaddr, buffer, size);
 }
 
-#define ICE_PA_WAYS      64
-#define ICE_PA_TTL       (HZ / 10)      /* 100ms */
-#define ICE_PA_REVALIDATE 256
-
-struct ice_pa_entry {
-    struct mm_struct *mm;
-    unsigned long     va_page;
-    phys_addr_t       pa;
-    unsigned long     stamp;
-    unsigned long     hits;
-};
-
-static DEFINE_PER_CPU(struct ice_pa_entry *, g_pa_cache);
-
-static inline struct ice_pa_entry *ice_pa_slot(unsigned long va_page)
-{
-    struct ice_pa_entry *arr = this_cpu_read(g_pa_cache);
-
-    if (!arr)
-        return NULL;
-    return &arr[(va_page >> PAGE_SHIFT) & (ICE_PA_WAYS - 1)];
-}
-
-/* 读专用：翻译结果缓存，带 mm 校验/TTL/定期重验 */
-static int ice_translate_cached(struct mm_struct *mm, unsigned long va,
-                                phys_addr_t *paddr)
-{
-    unsigned long va_page = va & PAGE_MASK;
-    unsigned long off = va & ~PAGE_MASK;
-    struct ice_pa_entry *e;
-    unsigned long now = jiffies;
-    int ret;
-
-    preempt_disable();
-    e = ice_pa_slot(va_page);
-
-    if (!e) {
-        preempt_enable();
-        return ice_walk_translate_va_to_pa(mm, va, paddr);
-    }
-
-    if (e->mm == mm && e->va_page == va_page && e->pa &&
-        (now - e->stamp) < ICE_PA_TTL && (e->hits % ICE_PA_REVALIDATE) != 0) {
-        e->hits++;
-        *paddr = e->pa | off;
-        preempt_enable();
-        return 0;
-    }
-
-    ret = ice_walk_translate_va_to_pa(mm, va_page, &e->pa);
-    if (ret) {
-        preempt_enable();
-        return ret;
-    }
-
-    e->mm      = mm;
-    e->va_page = va_page;
-    e->stamp   = now;
-    e->hits    = 1;
-
-    *paddr = e->pa | off;
-    preempt_enable();
-    return 0;
-}
-
 static struct mm_struct *ice_get_mm_by_pid(pid_t pid)
 {
     struct task_struct *task;
@@ -382,6 +319,49 @@ static struct mm_struct *ice_get_mm_by_pid(pid_t pid)
     mm = get_task_mm(task);
     put_task_struct(task);
     return mm;
+}
+
+typedef long (*ice_gup_fn_t)(struct mm_struct *, unsigned long, unsigned long,
+                             unsigned int, struct page **,
+                             struct vm_area_struct **, int *);
+
+static ice_gup_fn_t g_gup_remote;
+
+static int ice_gup_rw(struct mm_struct *mm, unsigned long addr,
+                      void *buffer, size_t size, bool write)
+{
+    struct page *page = NULL;
+    void *kaddr;
+    long n;
+
+    if (!g_gup_remote) {
+        g_gup_remote = (ice_gup_fn_t)ice_sym_lookup("get_user_pages_remote");
+        if (!g_gup_remote)
+            return -ENOSYS;
+    }
+
+    n = g_gup_remote(mm, addr & PAGE_MASK, 1,
+                     write ? (FOLL_WRITE | FOLL_FORCE) : FOLL_FORCE,
+                     &page, NULL, NULL);
+    if (n != 1 || !page)
+        return -EFAULT;
+
+    kaddr = kmap_local_page(page);
+    if (!kaddr) {
+        put_page(page);
+        return -ENOMEM;
+    }
+
+    if (write) {
+        ice_copy_nofault(kaddr + (addr & ~PAGE_MASK), buffer, size);
+        set_page_dirty_lock(page);
+    } else {
+        ice_copy_nofault(buffer, kaddr + (addr & ~PAGE_MASK), size);
+    }
+
+    kunmap_local_page(page);
+    put_page(page);
+    return 0;
 }
 
 static int ice_rw_mem_force(struct mm_struct *mm, unsigned long addr,
@@ -402,10 +382,7 @@ static int ice_rw_mem_force(struct mm_struct *mm, unsigned long addr,
         if (bytes_this_page > size - bytes_processed)
             bytes_this_page = size - bytes_processed;
 
-        if (write)
-            status = ice_walk_translate_va_to_pa(mm, current_vaddr, &paddr);
-        else
-            status = ice_translate_cached(mm, current_vaddr, &paddr);
+        status = ice_walk_translate_va_to_pa(mm, current_vaddr, &paddr);
 
         if (status == 0) {
             if (!write)
@@ -424,6 +401,11 @@ static int ice_rw_mem_force(struct mm_struct *mm, unsigned long addr,
                                 (const uint8_t *)buffer + bytes_processed, bytes_this_page);
             }
         }
+
+        if (status != 0)
+            status = ice_gup_rw(mm, current_vaddr,
+                                (uint8_t *)buffer + bytes_processed,
+                                bytes_this_page, write);
 
         if (status == 0) {
             bytes_done += bytes_this_page;
@@ -448,23 +430,6 @@ int ice_read_mem(COPY_MEMORY *cm)
         return -EINVAL;
     if (cm->size > ICE_MAX_RW_SIZE)
         return -EINVAL;
-
-    if (cm->size <= 128) {
-        u8 stack_buf[128];
-
-        mm = ice_get_mm_by_pid(cm->pid);
-        if (!mm)
-            return -ESRCH;
-
-        ret = ice_rw_mem_force(mm, cm->addr, stack_buf, cm->size, false);
-        mmput(mm);
-
-        if (ret > 0 &&
-            copy_to_user((void __user *)cm->buffer, stack_buf, ret))
-            ret = -EFAULT;
-
-        return ret;
-    }
 
     kbuf = kvmalloc(cm->size, GFP_KERNEL);
     if (!kbuf)
@@ -498,21 +463,6 @@ int ice_write_mem(COPY_MEMORY *cm)
     if (cm->size > ICE_MAX_RW_SIZE)
         return -EINVAL;
 
-    if (cm->size <= 128) {
-        u8 stack_buf[128];
-
-        if (copy_from_user(stack_buf, (void __user *)cm->buffer, cm->size))
-            return -EFAULT;
-
-        mm = ice_get_mm_by_pid(cm->pid);
-        if (!mm)
-            return -ESRCH;
-
-        ret = ice_rw_mem_force(mm, cm->addr, stack_buf, cm->size, true);
-        mmput(mm);
-        return ret;
-    }
-
     kbuf = kvmalloc(cm->size, GFP_KERNEL);
     if (!kbuf)
         return -ENOMEM;
@@ -537,7 +487,6 @@ int ice_write_mem(COPY_MEMORY *cm)
 
 int ice_mem_init(void)
 {
-    int cpu;
     int ret;
 
     ret = ice_alloc_pte_slots();
@@ -546,22 +495,11 @@ int ice_mem_init(void)
         return ret;
     }
 
-    for_each_possible_cpu(cpu)
-        per_cpu(g_pa_cache, cpu) =
-            kzalloc(sizeof(struct ice_pa_entry) * ICE_PA_WAYS, GFP_KERNEL);
-
     pr_info("[IceDriver] memory ready\n");
     return 0;
 }
 
 void ice_mem_exit(void)
 {
-    int cpu;
-
-    for_each_possible_cpu(cpu) {
-        kfree(per_cpu(g_pa_cache, cpu));
-        per_cpu(g_pa_cache, cpu) = NULL;
-    }
-
     ice_free_pte_slots();
 }
