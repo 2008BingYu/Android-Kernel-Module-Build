@@ -24,6 +24,12 @@
 
 #define ICE_MAX_RW_SIZE (1024 * 1024)
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 11, 0)
+#define ICE_KVER_KMAP 1
+#define kmap_local_page(p) kmap_atomic(p)
+#define kunmap_local(a)    kunmap_atomic(a)
+#endif
+
 #define ICE_ASM_EXTABLE(from, to)                             \
     "   .pushsection    __ex_table, \"a\"\n"                  \
     "   .align          3\n"                                  \

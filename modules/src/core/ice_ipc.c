@@ -11,6 +11,7 @@
 #include "ice_compat.h"
 #include "ice_device.h"
 #include "ice_ioctl.h"
+#include "ice_sym.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
 static unsigned long (*g_kln)(const char *);
