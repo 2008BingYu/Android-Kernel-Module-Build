@@ -327,11 +327,7 @@ static struct mm_struct *ice_get_mm_by_pid(pid_t pid)
     return mm;
 }
 
-typedef long (*ice_gup_fn_t)(struct mm_struct *, unsigned long, unsigned long,
-                             unsigned int, struct page **,
-                             struct vm_area_struct **, int *);
-
-static ice_gup_fn_t g_gup_remote;
+static __typeof__(&get_user_pages_remote) g_gup_remote;
 
 static int ice_gup_rw(struct mm_struct *mm, unsigned long addr,
                       void *buffer, size_t size, bool write)
@@ -341,14 +337,18 @@ static int ice_gup_rw(struct mm_struct *mm, unsigned long addr,
     long n;
 
     if (!g_gup_remote) {
-        g_gup_remote = (ice_gup_fn_t)ice_sym_lookup("get_user_pages_remote");
+        g_gup_remote = (__typeof__(g_gup_remote))(void *)ice_sym_lookup("get_user_pages_remote");
         if (!g_gup_remote)
             return -ENOSYS;
     }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
     n = g_gup_remote(mm, addr & PAGE_MASK, 1,
-                     write ? (FOLL_WRITE | FOLL_FORCE) : FOLL_FORCE,
-                     &page, NULL, NULL);
+                     write ? (FOLL_WRITE | FOLL_FORCE) : FOLL_FORCE, &page, NULL);
+#else
+    n = g_gup_remote(mm, addr & PAGE_MASK, 1,
+                     write ? (FOLL_WRITE | FOLL_FORCE) : FOLL_FORCE, &page, NULL, NULL);
+#endif
     if (n != 1 || !page)
         return -EFAULT;
 
