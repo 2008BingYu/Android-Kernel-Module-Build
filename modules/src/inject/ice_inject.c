@@ -53,9 +53,11 @@ long ice_inject_so(INJECT_SO *is)
 #else
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
-#define ICE_TWA_ARG enum task_work_notify_mode
+#define ICE_TWA_ARG  enum task_work_notify_mode
+#define ICE_TWA_MODE TWA_SIGNAL
 #else
-#define ICE_TWA_ARG bool
+#define ICE_TWA_ARG  bool
+#define ICE_TWA_MODE true
 #endif
 
 static struct perf_event *(*ice_bp_register)(struct perf_event_attr *, perf_overflow_handler_t,
@@ -105,6 +107,7 @@ static void ice_inject_work(struct callback_head *tw)
 
     (void)tw;
     g_inj.work_pending = false;
+    pr_info("[IceDriver] inject work: state=%d\n", g_inj.state);
 
     if (g_inj.state != 1)
         return;
@@ -127,6 +130,7 @@ static void ice_inject_ret_hit(struct perf_event *bp, struct perf_sample_data *d
         return;
     }
 
+    pr_info("[IceDriver] inject ret hit\n");
     g_inj.handle = r->regs[0];
     *r = g_inj.saved;
     ice_perf_disable(bp);
@@ -257,7 +261,7 @@ long ice_inject_so(INJECT_SO *is)
     g_inj.state = 1;
     g_inj.work_pending = true;
     init_task_work(&g_inj.tw, ice_inject_work);
-    if (ice_task_work_add(t, &g_inj.tw, TWA_RESUME)) {
+    if (ice_task_work_add(t, &g_inj.tw, ICE_TWA_MODE)) {
         ret = -EAGAIN;
         goto fail;
     }
