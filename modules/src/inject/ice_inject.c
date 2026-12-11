@@ -74,6 +74,7 @@ static struct {
     struct callback_head tw;
     struct perf_event   *bp;
     uintptr_t            scratch;
+    uintptr_t            trap;
     uintptr_t            dlopen;
     uintptr_t            handle;
     int                  state;
@@ -115,7 +116,7 @@ static void ice_inject_work(struct callback_head *tw)
     g_inj.saved = *r;
     r->regs[0]  = g_inj.scratch;
     r->regs[1]  = 2;
-    r->regs[30] = 0;
+    r->regs[30] = g_inj.trap;
     r->pc       = g_inj.dlopen;
 }
 
@@ -125,7 +126,7 @@ static void ice_inject_ret_hit(struct perf_event *bp, struct perf_sample_data *d
     struct pt_regs *r = task_pt_regs(current);
 
     (void)data;
-    if (regs->pc != 0 || (g_inj.state != 1 && g_inj.state != 3)) {
+    if (regs->pc != g_inj.trap || (g_inj.state != 1 && g_inj.state != 3)) {
         ice_perf_disable(bp);
         return;
     }
@@ -197,7 +198,7 @@ long ice_inject_so(INJECT_SO *is)
     if (g_inj.task || g_inj.bp || g_inj.work_pending)
         return -EBUSY;
 
-    if (!is || !is->path || !is->dlopen || !is->scratch)
+    if (!is || !is->path || !is->dlopen || !is->scratch || !is->trap)
         return -EINVAL;
 
     memset(kpath, 0, sizeof(kpath));
@@ -228,6 +229,7 @@ long ice_inject_so(INJECT_SO *is)
     g_inj.mm       = mm;
     g_inj.dlopen   = is->dlopen;
     g_inj.scratch  = is->scratch;
+    g_inj.trap     = is->trap;
     init_completion(&g_inj.done);
 
     {
@@ -249,7 +251,7 @@ long ice_inject_so(INJECT_SO *is)
     at.type    = PERF_TYPE_BREAKPOINT;
     at.size    = sizeof(at);
     at.bp_type = HW_BREAKPOINT_X;
-    at.bp_addr = 0;
+    at.bp_addr = g_inj.trap;
     at.bp_len  = HW_BREAKPOINT_LEN_4;
 
     g_inj.bp = ice_bp_register(&at, ice_inject_ret_hit, NULL, t);
