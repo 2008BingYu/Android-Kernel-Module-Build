@@ -52,13 +52,17 @@ long ice_inject_so(INJECT_SO *is)
 
 #else
 
-typedef void (*ice_bp_handler_t)(struct perf_event *, struct perf_sample_data *, struct pt_regs *);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+#define ICE_TWA_ARG enum task_work_notify_mode
+#else
+#define ICE_TWA_ARG bool
+#endif
 
-static struct perf_event *(*ice_bp_register)(struct perf_event_attr *, ice_bp_handler_t,
+static struct perf_event *(*ice_bp_register)(struct perf_event_attr *, perf_overflow_handler_t,
                                              void *, struct task_struct *);
 static int (*ice_bp_unregister)(struct perf_event *);
 static void (*ice_perf_disable)(struct perf_event *);
-static int (*ice_task_work_add)(struct task_struct *, struct callback_head *, int);
+static int (*ice_task_work_add)(struct task_struct *, struct callback_head *, ICE_TWA_ARG);
 
 static struct {
     struct task_struct  *task;
