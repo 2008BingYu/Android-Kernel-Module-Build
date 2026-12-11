@@ -66,6 +66,12 @@ struct ice_inject_ctx {
 
 static struct ice_inject_ctx g_inj;
 
+typedef void (*ice_bp_handler_t)(struct perf_event *, struct perf_sample_data *, struct pt_regs *);
+
+static struct perf_event *(*ice_bp_register)(struct perf_event_attr *, ice_bp_handler_t,
+                                             void *, struct task_struct *);
+static int (*ice_bp_unregister)(struct perf_event *);
+static void (*ice_perf_disable)(struct perf_event *);
 static unsigned long (*ice_vm_mmap)(struct mm_struct *, unsigned long, unsigned long,
                                     unsigned long, unsigned long, unsigned long);
 static int (*ice_vm_munmap)(struct mm_struct *, unsigned long, unsigned long);
@@ -78,13 +84,13 @@ static void ice_inject_ret_hit(struct perf_event *bp, struct perf_sample_data *d
 
     (void)data;
     if (g_inj.state != 1 || regs->pc != 0) {
-        perf_event_disable(bp);
+        ice_perf_disable(bp);
         return;
     }
 
     g_inj.handle = r->regs[0];
     *r = g_inj.saved;
-    perf_event_disable(bp);
+    ice_perf_disable(bp);
     g_inj.state = 2;
     complete(&g_inj.done);
 }
@@ -107,7 +113,7 @@ static void ice_inject_work(struct callback_head *tw)
 static void ice_inject_release(void)
 {
     if (g_inj.bp) {
-        unregister_hw_breakpoint(g_inj.bp);
+        ice_bp_unregister(g_inj.bp);
         g_inj.bp = NULL;
     }
     if (g_inj.task) {
@@ -137,8 +143,15 @@ int ice_inject_init(void)
         ice_vm_munmap = (void *)ice_sym_lookup("vm_munmap");
     if (!ice_task_work_add)
         ice_task_work_add = (void *)ice_sym_lookup("task_work_add");
+    if (!ice_bp_register)
+        ice_bp_register = (void *)ice_sym_lookup("register_user_hw_breakpoint");
+    if (!ice_bp_unregister)
+        ice_bp_unregister = (void *)ice_sym_lookup("unregister_hw_breakpoint");
+    if (!ice_perf_disable)
+        ice_perf_disable = (void *)ice_sym_lookup("perf_event_disable");
 
-    if (!ice_vm_mmap || !ice_task_work_add) {
+    if (!ice_vm_mmap || !ice_task_work_add || !ice_bp_register ||
+        !ice_bp_unregister || !ice_perf_disable) {
         pr_info("[IceDriver] inject symbol missing\n");
         return -1;
     }
@@ -160,6 +173,7 @@ long ice_inject_so(INJECT_SO *is)
     struct mm_struct *mm;
     char kpath[256];
     unsigned long addr, timeout;
+    size_t lim;
     int len, ret;
 
     if (!is || !is->path || !is->dlopen)
@@ -168,7 +182,8 @@ long ice_inject_so(INJECT_SO *is)
         return -EBUSY;
 
     memset(kpath, 0, sizeof(kpath));
-    if (strncpy_from_user(kpath, (void __user *)is->path, sizeof(kpath) - 1) < 0)
+    lim = sizeof(kpath) - 1;
+    if (strncpy_from_user(kpath, (void __user *)is->path, lim) < 0)
         return -EFAULT;
     len = (int)strlen(kpath) + 1;
 
@@ -209,7 +224,7 @@ long ice_inject_so(INJECT_SO *is)
     at.bp_addr = 0;
     at.bp_len  = HW_BREAKPOINT_LEN_4;
 
-    g_inj.bp = register_user_hw_breakpoint(&at, ice_inject_ret_hit, NULL, t);
+    g_inj.bp = ice_bp_register ? ice_bp_register(&at, ice_inject_ret_hit, NULL, t) : NULL;
     if (!g_inj.bp) {
         ret = -EINVAL;
         is->state = ret;
