@@ -10,8 +10,7 @@
     X(OP_MODULE_BASE,  0x802)    \
     X(OP_READ_MEM,     0x803)    \
     X(OP_WRITE_MEM,    0x804)    \
-    X(OP_TOUCH,        0x805)    \
-    X(OP_INJECT,       0x806)
+    X(OP_TOUCH,        0x805)
 
 enum ice_ops {
 #define ICE_OP_ENUM(name, val) name = val,
@@ -72,19 +71,6 @@ typedef struct _TOUCH_IO {
     int       x_max;
     int       y_max;
 } TOUCH_IO;
-
-typedef struct _INJECT_SO {
-    pid_t     pid;
-    char     *path;
-    uintptr_t dlopen;
-    uintptr_t scratch;
-    uintptr_t cave;
-    uintptr_t stub;
-    uint32_t  flags;
-    int       timeout_ms;
-    int       state;
-    uintptr_t ret;
-} INJECT_SO;
 
 typedef struct _ICE_FILE_CTX {
     bool authorized;
