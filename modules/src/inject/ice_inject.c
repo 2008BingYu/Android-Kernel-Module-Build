@@ -221,8 +221,10 @@ long ice_inject_so(INJECT_SO *is)
     g_inj.scratch  = is->scratch;
     init_completion(&g_inj.done);
 
-    if (access_process_vm(t, g_inj.scratch, kpath, len, FOLL_WRITE) != len)
+    if (access_process_vm(t, g_inj.scratch, kpath, len, FOLL_WRITE) != len) {
+        ret = -EFAULT;
         goto fail;
+    }
 
     memset(&at, 0, sizeof(at));
     at.type    = PERF_TYPE_BREAKPOINT;
@@ -232,16 +234,22 @@ long ice_inject_so(INJECT_SO *is)
     at.bp_len  = HW_BREAKPOINT_LEN_4;
 
     g_inj.bp = ice_bp_register(&at, ice_inject_ret_hit, NULL, t);
-    if (!g_inj.bp)
+    if (!g_inj.bp) {
+        ret = -ENODEV;
         goto fail;
+    }
 
     g_inj.state = 1;
     g_inj.work_pending = true;
     init_task_work(&g_inj.tw, ice_inject_work);
-    ice_task_work_add(t, &g_inj.tw, TWA_RESUME);
+    if (ice_task_work_add(t, &g_inj.tw, TWA_RESUME)) {
+        ret = -EAGAIN;
+        goto fail;
+    }
 
     timeout = msecs_to_jiffies(is->timeout_ms > 0 ? is->timeout_ms : ICE_INJECT_TIMEOUT);
     if (!wait_for_completion_timeout(&g_inj.done, timeout)) {
+        pr_info("[IceDriver] inject timeout\n");
         g_inj.state = 3;
         is->state = -ETIMEDOUT;
         return -ETIMEDOUT;
@@ -255,6 +263,7 @@ long ice_inject_so(INJECT_SO *is)
     return ret;
 
 fail:
+    pr_info("[IceDriver] inject fail ret=%d\n", ret);
     g_inj.state = 3;
     is->state = ret;
     if (g_inj.bp) {
