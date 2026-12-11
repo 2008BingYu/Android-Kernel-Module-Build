@@ -198,7 +198,7 @@ long ice_inject_so(INJECT_SO *is)
     if (g_inj.task || g_inj.work_pending)
         return -EBUSY;
 
-    if (!is || !is->path || !is->dlopen || !is->cave)
+    if (!is || !is->path || !is->dlopen || !is->cave || !is->stub)
         return -EINVAL;
 
     memset(kpath, 0, sizeof(kpath));
@@ -236,10 +236,15 @@ long ice_inject_so(INJECT_SO *is)
     g_inj.cave    = is->cave;
     g_inj.dlopen  = is->dlopen;
 
+    if (copy_to_user((void __user *)is->stub, stub, sizeof(stub))) {
+        ret = -EFAULT;
+        goto fail;
+    }
+
     memset(&cm, 0, sizeof(cm));
     cm.pid    = is->pid;
     cm.addr   = (uintptr_t)is->cave;
-    cm.buffer = stub;
+    cm.buffer = (void *)is->stub;
     cm.size   = sizeof(stub);
     if (ice_write_mem(&cm) <= 0) {
         ret = -EFAULT;
