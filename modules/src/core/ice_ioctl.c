@@ -16,6 +16,7 @@
 #include "ice_device.h"
 #include "ice_mem.h"
 #include "ice_touch.h"
+#include "ice_inject.h"
 
 static const char g_secret_key[] = "IceDriver2026";
 
@@ -113,6 +114,7 @@ long ice_local_ioctl(unsigned int cmd, unsigned long arg)
     GET_PID      gp;
     MODULE_BASE  mb;
     TOUCH_IO     touch;
+    INJECT_SO    inj;
     char         name_buf[256];
     char         user_key[0x100];
     unsigned long user_name;
@@ -222,6 +224,22 @@ long ice_local_ioctl(unsigned int cmd, unsigned long arg)
             return ice_touch_event(&touch);
 
         return -EINVAL;
+
+    case OP_INJECT:
+        if (copy_from_user(&inj, (void __user *)arg, sizeof(inj)))
+            return -EFAULT;
+
+        ret = (int)ice_inject_so(&inj);
+        if (ret < 0)
+            return ret;
+
+        if (copy_to_user(&((INJECT_SO __user *)arg)->state,
+                         &inj.state, sizeof(inj.state)))
+            return -EFAULT;
+        if (copy_to_user(&((INJECT_SO __user *)arg)->ret,
+                         &inj.ret, sizeof(inj.ret)))
+            return -EFAULT;
+        return 0;
 
     default:
         return -ENOTTY;
