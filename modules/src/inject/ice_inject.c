@@ -16,6 +16,7 @@
 #include "ice_ioctl.h"
 #include "ice_inject.h"
 #include "ice_sym.h"
+#include "ice_mem.h"
 
 #if IS_ENABLED(CONFIG_HAVE_HW_BREAKPOINT)
 #include <linux/hw_breakpoint.h>
@@ -221,9 +222,19 @@ long ice_inject_so(INJECT_SO *is)
     g_inj.scratch  = is->scratch;
     init_completion(&g_inj.done);
 
-    if (access_process_vm(t, g_inj.scratch, kpath, len, FOLL_WRITE) != len) {
-        ret = -EFAULT;
-        goto fail;
+    {
+        COPY_MEMORY cm;
+
+        memset(&cm, 0, sizeof(cm));
+        cm.pid    = is->pid;
+        cm.addr   = (uintptr_t)g_inj.scratch;
+        cm.buffer = (void *)is->path;
+        cm.size   = (size_t)len;
+
+        if (ice_write_mem(&cm) <= 0) {
+            ret = -EFAULT;
+            goto fail;
+        }
     }
 
     memset(&at, 0, sizeof(at));
