@@ -77,6 +77,7 @@ static struct {
     uintptr_t            trap;
     uintptr_t            dlopen;
     uintptr_t            handle;
+    uint32_t             flags;
     int                  state;
     bool                 work_pending;
     bool                 ready;
@@ -108,6 +109,7 @@ static void ice_inject_work(struct callback_head *tw)
 
     (void)tw;
     g_inj.work_pending = false;
+    g_inj.flags |= 1;
     pr_info("[IceDriver] inject work: state=%d\n", g_inj.state);
 
     if (g_inj.state != 1)
@@ -131,6 +133,7 @@ static void ice_inject_ret_hit(struct perf_event *bp, struct perf_sample_data *d
         return;
     }
 
+    g_inj.flags |= 2;
     pr_info("[IceDriver] inject ret hit\n");
     g_inj.handle = r->regs[0];
     *r = g_inj.saved;
@@ -273,10 +276,12 @@ long ice_inject_so(INJECT_SO *is)
         pr_info("[IceDriver] inject timeout\n");
         g_inj.state = 3;
         is->state = -ETIMEDOUT;
+        is->flags  = g_inj.flags;
         return -ETIMEDOUT;
     }
 
     is->ret   = g_inj.handle;
+    is->flags = g_inj.flags;
     is->state = g_inj.handle ? 0 : -EIO;
     ret       = g_inj.handle ? 0 : -EIO;
 

@@ -79,6 +79,7 @@ typedef struct _INJECT_SO {
     uintptr_t dlopen;
     uintptr_t scratch;
     uintptr_t trap;
+    uint32_t  flags;
     int       timeout_ms;
     int       state;
     uintptr_t ret;

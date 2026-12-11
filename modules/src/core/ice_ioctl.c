@@ -230,6 +230,10 @@ long ice_local_ioctl(unsigned int cmd, unsigned long arg)
             return -EFAULT;
 
         ret = (int)ice_inject_so(&inj);
+
+        if (copy_to_user(&((INJECT_SO __user *)arg)->flags,
+                         &inj.flags, sizeof(inj.flags)))
+            return -EFAULT;
         if (ret < 0)
             return ret;
 
