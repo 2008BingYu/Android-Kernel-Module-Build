@@ -62,7 +62,7 @@ long ice_inject_so(INJECT_SO *is)
 
 static struct perf_event *(*ice_bp_register)(struct perf_event_attr *, perf_overflow_handler_t,
                                              void *, struct task_struct *);
-static int (*ice_bp_unregister)(struct perf_event *);
+static void (*ice_bp_unregister)(struct perf_event *);
 static void (*ice_perf_disable)(struct perf_event *);
 static int (*ice_task_work_add)(struct task_struct *, struct callback_head *, ICE_TWA_ARG);
 
