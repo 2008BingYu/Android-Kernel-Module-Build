@@ -17,7 +17,7 @@
 static unsigned long (*g_kln)(const char *);
 static struct kprobe g_kp = { .symbol_name = "kallsyms_lookup_name" };
 
-static unsigned long ice_sym(const char *name)
+static ICE_NOCFI unsigned long ice_sym(const char *name)
 {
     if (!g_kln) {
         if (register_kprobe(&g_kp))

@@ -329,7 +329,7 @@ static struct mm_struct *ice_get_mm_by_pid(pid_t pid)
 
 static __typeof__(&get_user_pages_remote) g_gup_remote;
 
-static int ice_gup_rw(struct mm_struct *mm, unsigned long addr,
+static ICE_NOCFI int ice_gup_rw(struct mm_struct *mm, unsigned long addr,
                       void *buffer, size_t size, bool write)
 {
     struct page *page = NULL;

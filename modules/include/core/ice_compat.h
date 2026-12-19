@@ -4,6 +4,12 @@
 #include <linux/version.h>
 #include <linux/mm.h>
 
+#if defined(__clang__)
+#define ICE_NOCFI __attribute__((no_sanitize("cfi"), noinline))
+#else
+#define ICE_NOCFI __attribute__((noinline))
+#endif
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
     #define ICE_HAS_P4D 1
 #else
