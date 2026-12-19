@@ -5,9 +5,9 @@
 #include <linux/mm.h>
 
 #if defined(__clang__)
-#define ICE_NOCFI __attribute__((no_sanitize("cfi"), noinline))
+#define ICE_NOCFI __attribute__((no_sanitize("cfi"))) noinline
 #else
-#define ICE_NOCFI __attribute__((noinline))
+#define ICE_NOCFI noinline
 #endif
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
