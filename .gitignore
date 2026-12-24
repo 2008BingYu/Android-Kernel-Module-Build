@@ -1,0 +1,12 @@
+# build outputs
+out/
+.build-drv/
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+*.d
+*.symvers
+*.order
+*.log
