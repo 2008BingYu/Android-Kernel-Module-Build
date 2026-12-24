@@ -387,7 +387,11 @@ static ICE_NOCFI int ice_gup_rw(struct mm_struct *mm, unsigned long addr,
     long n;
 
     if (!g_gup_remote) {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+        g_gup_remote = (__typeof__(g_gup_remote))get_user_pages_remote;
+#else
         g_gup_remote = (__typeof__(g_gup_remote))(void *)ice_sym_lookup("get_user_pages_remote");
+#endif
         if (!g_gup_remote)
             return -ENOSYS;
     }

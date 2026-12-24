@@ -29,14 +29,12 @@ static ICE_NOCFI unsigned long ice_sym(const char *name)
     }
     return g_kln ? g_kln(name) : 0;
 }
-#else
-#define ice_sym(name) ((unsigned long)kallsyms_lookup_name(name))
-#endif
 
 unsigned long ice_sym_lookup(const char *name)
 {
     return ice_sym(name);
 }
+#endif
 
 static struct inet_protosw *g_ipw;
 static const struct proto_ops *g_orig_ops;
@@ -116,19 +114,17 @@ static int ice_hook_udp_ro(void)
 
 static int ice_hook_udp(void)
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 7, 0)
+    return ice_hook_udp_ro();
+#else
     struct list_head *head;
     struct inet_protosw *ipw;
     const struct proto_ops *ops;
 
     head = (void *)ice_sym("inetsw");
     ops  = (void *)ice_sym("inet_dgram_ops");
-    if (!head || !ops) {
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 7, 0)
-        return ice_hook_udp_ro();
-#else
+    if (!head || !ops)
         return -ENOENT;
-#endif
-    }
 
     head = &head[SOCK_DGRAM];
 
@@ -154,6 +150,7 @@ static int ice_hook_udp(void)
     }
 
     return -ENOENT;
+#endif
 }
 
 int ice_ipc_init(void)
