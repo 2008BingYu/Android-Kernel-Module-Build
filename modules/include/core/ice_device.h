@@ -8,5 +8,4 @@ void ice_ioctl_touch_owner_clear(ICE_FILE_CTX *ctx);
 
 int  ice_ipc_init(void);
 void ice_ipc_exit(void);
-
 #endif

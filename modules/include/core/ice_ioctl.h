@@ -76,5 +76,4 @@ typedef struct _ICE_FILE_CTX {
     bool authorized;
     bool touch_owner;
 } ICE_FILE_CTX;
-
 #endif

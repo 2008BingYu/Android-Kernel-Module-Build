@@ -10,4 +10,5 @@ int ice_read_mem(COPY_MEMORY *cm);
 int ice_write_mem(COPY_MEMORY *cm);
 int ice_module_base(MODULE_BASE *mb);
 
+int ice_write_kernel_ro(void *addr, const void *buf, size_t size);
 #endif

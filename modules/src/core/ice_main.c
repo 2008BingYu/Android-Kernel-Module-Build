@@ -11,26 +11,32 @@
 
 static int __init ice_init(void)
 {
-    if (ice_sym_init() < 0) {
-        pr_info("[IceDriver] symbol init failed\n");
-        return -1;
+    int ret;
+
+    ret = ice_sym_init();
+    if (ret < 0) {
+        pr_info("[IceDriver] symbol init failed %d\n", ret);
+        return ret;
     }
 
-    if (ice_mem_init() < 0) {
-        pr_info("[IceDriver] memory init failed\n");
+    ret = ice_mem_init();
+    if (ret < 0) {
+        pr_info("[IceDriver] memory init failed %d\n", ret);
         ice_sym_exit();
-        return -1;
+        return ret;
     }
 
-    if (ice_touch_init() < 0)
-        pr_info("[IceDriver] input init failed, disabled\n");
+    ret = ice_touch_init();
+    if (ret < 0)
+        pr_info("[IceDriver] input init failed %d, disabled\n", ret);
 
-    if (ice_ipc_init() < 0) {
-        pr_info("[IceDriver] ipc init failed\n");
+    ret = ice_ipc_init();
+    if (ret < 0) {
+        pr_info("[IceDriver] ipc init failed %d\n", ret);
         ice_touch_exit();
         ice_mem_exit();
         ice_sym_exit();
-        return -1;
+        return ret;
     }
 
     pr_info("[IceDriver] loaded\n");

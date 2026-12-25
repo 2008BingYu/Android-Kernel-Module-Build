@@ -1,7 +1,11 @@
 #include <linux/module.h>
+#include <linux/version.h>
 #include <linux/kernel.h>
 #include <linux/sched.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
 #include <linux/sched/mm.h>
+#include <linux/sched/task.h>
+#endif
 #include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/percpu.h>
@@ -23,12 +27,6 @@
 #include "ice_sym.h"
 
 #define ICE_MAX_RW_SIZE (1024 * 1024)
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 11, 0)
-#define ICE_KVER_KMAP 1
-#define kmap_local_page(p) kmap_atomic(p)
-#define kunmap_local(a)    kunmap_atomic(a)
-#endif
 
 #define ICE_ASM_EXTABLE(from, to)                             \
     "   .pushsection    __ex_table, \"a\"\n"                  \
@@ -159,7 +157,12 @@ static const uint64_t ICE_PTE_FLAGS = PTE_TYPE_PAGE | PTE_VALID | PTE_AF |
                                       PTE_SHARED | PTE_PXN | PTE_UXN |
                                       PTE_ATTRINDX(MT_NORMAL_NC);
 
-static inline void *ice_pte_map_page(phys_addr_t paddr, size_t size)
+static const uint64_t ICE_PTE_FLAGS_DATA = PTE_TYPE_PAGE | PTE_VALID | PTE_AF |
+                                           PTE_SHARED | PTE_PXN | PTE_UXN |
+                                           PTE_WRITE | PTE_ATTRINDX(MT_NORMAL);
+
+static inline void *ice_pte_map_page_flags(phys_addr_t paddr, size_t size,
+                                           uint64_t flags)
 {
     struct ice_pte_slot *s = this_cpu_ptr(&ice_pte_slots);
     uint64_t pfn = __phys_to_pfn(paddr);
@@ -173,10 +176,57 @@ static inline void *ice_pte_map_page(phys_addr_t paddr, size_t size)
     if (((paddr & ~PAGE_MASK) + size) > PAGE_SIZE)
         return ERR_PTR(-EINVAL);
 
-    set_pte(s->pte_address, pfn_pte(pfn, __pgprot(ICE_PTE_FLAGS)));
+    set_pte(s->pte_address, pfn_pte(pfn, __pgprot(flags)));
     ice_flush_tlb_addr_all_asid_current_cpu((uint64_t)s->base_address);
 
     return (uint8_t *)s->base_address + (paddr & ~PAGE_MASK);
+}
+
+static inline void *ice_pte_map_page(phys_addr_t paddr, size_t size)
+{
+    return ice_pte_map_page_flags(paddr, size, ICE_PTE_FLAGS);
+}
+
+int ice_write_kernel_ro(void *addr, const void *buf, size_t size)
+{
+    unsigned long vaddr = (unsigned long)addr;
+    const uint8_t *src = (const uint8_t *)buf;
+
+    if (!addr || !buf)
+        return -EINVAL;
+
+    while (size > 0) {
+        phys_addr_t paddr;
+        size_t chunk = PAGE_SIZE - (vaddr & (PAGE_SIZE - 1));
+        void *mapped;
+        int ret;
+
+        if (chunk > size)
+            chunk = size;
+
+        paddr = virt_to_phys((const void *)vaddr);
+        if (!paddr)
+            return -EFAULT;
+
+        preempt_disable();
+        mapped = ice_pte_map_page_flags(paddr, chunk, ICE_PTE_FLAGS_DATA);
+        if (IS_ERR(mapped)) {
+            ret = PTR_ERR(mapped);
+        } else {
+            memcpy(mapped, src, chunk);
+            ret = 0;
+        }
+        preempt_enable();
+
+        if (ret)
+            return ret;
+
+        vaddr += chunk;
+        src += chunk;
+        size -= chunk;
+    }
+
+    return 0;
 }
 
 static inline int ice_pte_read_physical(phys_addr_t paddr, void *buffer, size_t size)
@@ -288,7 +338,7 @@ static inline int ice_linear_read_physical(phys_addr_t paddr, void *buffer, size
         return -EINVAL;
     if (size > PAGE_SIZE - (paddr & ~PAGE_MASK))
         return -EINVAL;
-    if (!__is_lm_address((unsigned long)kernel_vaddr))
+    if (!ICE_IS_LM_ADDR(kernel_vaddr))
         return -EFAULT;
 
     return ice_copy_nofault(buffer, kernel_vaddr, size);
@@ -302,7 +352,7 @@ static inline int ice_linear_write_physical(phys_addr_t paddr, const void *buffe
         return -EINVAL;
     if ((paddr & ~PAGE_MASK) + size > PAGE_SIZE)
         return -EINVAL;
-    if (!__is_lm_address((unsigned long)kernel_vaddr))
+    if (!ICE_IS_LM_ADDR(kernel_vaddr))
         return -EFAULT;
 
     return ice_copy_nofault(kernel_vaddr, buffer, size);
@@ -337,17 +387,31 @@ static ICE_NOCFI int ice_gup_rw(struct mm_struct *mm, unsigned long addr,
     long n;
 
     if (!g_gup_remote) {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+        g_gup_remote = (__typeof__(g_gup_remote))get_user_pages_remote;
+#else
         g_gup_remote = (__typeof__(g_gup_remote))(void *)ice_sym_lookup("get_user_pages_remote");
+#endif
         if (!g_gup_remote)
             return -ENOSYS;
     }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
     n = g_gup_remote(mm, addr & PAGE_MASK, 1,
-                     write ? (FOLL_WRITE | FOLL_FORCE) : FOLL_FORCE, &page, NULL);
-#else
+                     write ? (FOLL_WRITE | FOLL_FORCE) : FOLL_FORCE,
+                     &page, NULL);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
     n = g_gup_remote(mm, addr & PAGE_MASK, 1,
-                     write ? (FOLL_WRITE | FOLL_FORCE) : FOLL_FORCE, &page, NULL, NULL);
+                     write ? (FOLL_WRITE | FOLL_FORCE) : FOLL_FORCE,
+                     &page, NULL, NULL);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(4, 10, 0)
+    n = g_gup_remote(NULL, mm, addr & PAGE_MASK, 1,
+                     write ? (FOLL_WRITE | FOLL_FORCE) : FOLL_FORCE,
+                     &page, NULL, NULL);
+#else
+    n = g_gup_remote(NULL, mm, addr & PAGE_MASK, 1,
+                     write ? (FOLL_WRITE | FOLL_FORCE) : FOLL_FORCE,
+                     &page, NULL);
 #endif
     if (n != 1 || !page)
         return -EFAULT;
@@ -437,13 +501,13 @@ int ice_read_mem(COPY_MEMORY *cm)
     if (cm->size > ICE_MAX_RW_SIZE)
         return -EINVAL;
 
-    kbuf = kvmalloc(cm->size, GFP_KERNEL);
+    kbuf = ice_kvmalloc(cm->size, GFP_KERNEL);
     if (!kbuf)
         return -ENOMEM;
 
     mm = ice_get_mm_by_pid(cm->pid);
     if (!mm) {
-        kvfree(kbuf);
+        ice_kvfree(kbuf);
         return -ESRCH;
     }
 
@@ -454,7 +518,7 @@ int ice_read_mem(COPY_MEMORY *cm)
         copy_to_user((void __user *)cm->buffer, kbuf, ret))
         ret = -EFAULT;
 
-    kvfree(kbuf);
+    ice_kvfree(kbuf);
     return ret;
 }
 
@@ -469,25 +533,25 @@ int ice_write_mem(COPY_MEMORY *cm)
     if (cm->size > ICE_MAX_RW_SIZE)
         return -EINVAL;
 
-    kbuf = kvmalloc(cm->size, GFP_KERNEL);
+    kbuf = ice_kvmalloc(cm->size, GFP_KERNEL);
     if (!kbuf)
         return -ENOMEM;
 
     if (copy_from_user(kbuf, (void __user *)cm->buffer, cm->size)) {
-        kvfree(kbuf);
+        ice_kvfree(kbuf);
         return -EFAULT;
     }
 
     mm = ice_get_mm_by_pid(cm->pid);
     if (!mm) {
-        kvfree(kbuf);
+        ice_kvfree(kbuf);
         return -ESRCH;
     }
 
     ret = ice_rw_mem_force(mm, cm->addr, kbuf, cm->size, true);
     mmput(mm);
 
-    kvfree(kbuf);
+    ice_kvfree(kbuf);
     return ret;
 }
 

@@ -9,5 +9,4 @@ void ice_touch_reset(void);
 
 int ice_touch_geom(TOUCH_IO *t);
 int ice_touch_event(const TOUCH_IO *t);
-
 #endif

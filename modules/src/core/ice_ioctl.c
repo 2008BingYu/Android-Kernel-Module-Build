@@ -1,17 +1,21 @@
 #include <linux/module.h>
+#include <linux/version.h>
 #include <linux/kernel.h>
 #include <linux/fs.h>
 #include <linux/sched.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
 #include <linux/sched/signal.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
+#include <linux/refcount.h>
+#endif
 #include <linux/mm.h>
 #include <linux/uaccess.h>
 #include <linux/slab.h>
-#include <linux/refcount.h>
 #include <linux/timekeeping.h>
 #include <linux/cred.h>
 
+#include "ice_compat.h"
 #include "ice_ioctl.h"
 #include "ice_device.h"
 #include "ice_mem.h"
@@ -37,7 +41,11 @@ static bool ice_ready(ICE_FILE_CTX *ctx)
 
 static inline struct task_struct *ice_try_get_task_struct(struct task_struct *t)
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 1, 0)
+    return atomic_inc_not_zero(&t->usage) ? t : NULL;
+#else
     return refcount_inc_not_zero(&t->usage) ? t : NULL;
+#endif
 }
 
 static pid_t ice_get_pid_by_name(const char *name)
