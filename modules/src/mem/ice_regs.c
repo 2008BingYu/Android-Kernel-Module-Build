@@ -36,47 +36,34 @@ static ice_twa_fn  g_task_work_add;
 static ice_mm_fn   g_kthread_use_mm;
 static ice_mm_fn   g_kthread_unuse_mm;
 
-/*
- * sizeof(struct pt_regs) 随内核配置变化（CONFIG_ARM_SDE_INTERFACE 加 sdei_ttbr1，
- * CONFIG_DEBUG_LOCK_ALLOC / CONFIG_RCU 加尾部字段），模块编译头算出的偏移不一定
- * 和真机内核一致。这里不依赖 sizeof，从栈顶往回找满足下列全部条件的那一帧：
- *   pstate 是合法 SPSR（EL0t）、pc 4 字节对齐的用户代码地址、
- *   sp 16 字节对齐的用户地址、lr 4 字节对齐的用户地址。
- */
-static inline bool ice_regs_sane(const struct pt_regs *r)
-{
-    u64 ps = r->pstate;
-    u64 pc = r->pc;
-    u64 sp = r->sp;
-    u64 lr = r->regs[30];
-
-    if (ps >= 0x400 || (ps & 0xF) != 0)
-        return false;
-    if (pc < 0x1000 || pc >= (1ULL << 48) || (pc & 3) != 0)
-        return false;
-    if (sp >= (1ULL << 48) || (sp & 0xF) != 0)
-        return false;
-    if (lr >= (1ULL << 48) || (lr & 3) != 0)
-        return false;
-    return true;
-}
-
 static inline struct pt_regs *ice_task_pt_regs(struct task_struct *t)
 {
-    void *stack = task_stack_page(t);
     unsigned long end;
     unsigned long d;
+    void *stack = task_stack_page(t);
 
     if (!stack)
         return NULL;
 
     end = (unsigned long)stack + THREAD_SIZE - 16;
 
-    for (d = 0x118; d <= 0x1A0; d += 8) {
+    for (d = 0x100; d <= 0x1C0; d += 8) {
         struct pt_regs *r = (struct pt_regs *)(end - d);
+        u64 ps = r->pstate;
+        u64 pc = r->pc;
+        u64 sp = r->sp;
+        u64 lr = r->regs[30];
 
-        if (ice_regs_sane(r))
-            return r;
+        if ((ps & 0x1F) != 0)
+            continue;
+        if (pc < 0x1000 || pc >= (1ULL << 48) || (pc & 3) != 0)
+            continue;
+        if (sp >= (1ULL << 48) || (sp & 0xF) != 0)
+            continue;
+        if (lr >= (1ULL << 48) || (lr & 3) != 0)
+            continue;
+
+        return r;
     }
 
     return NULL;
@@ -211,8 +198,7 @@ int ice_set_regs(REGS_IO *ri)
     memcpy(&req->ri, ri, sizeof(req->ri));
     init_task_work(&req->work, ice_regs_apply);
 
-    ret = g_task_work_add(t, &req->work, ICE_TWA_RESUME);
-    if (ret) {
+    if (g_task_work_add(t, &req->work, ICE_TWA_RESUME)) {
         kfree(req);
         module_put(THIS_MODULE);
         ret = -EINVAL;
