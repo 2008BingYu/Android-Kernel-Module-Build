@@ -377,6 +377,81 @@ static struct mm_struct *ice_get_mm_by_pid(pid_t pid)
     return mm;
 }
 
+static void ice_flush_icache_kaddr(unsigned long kaddr, size_t len)
+{
+#if defined(CONFIG_ARM64)
+    unsigned long start = kaddr & ~63UL;
+    unsigned long end = kaddr + len;
+    unsigned long p;
+
+    for (p = start; p < end; p += 64)
+        asm volatile("dc cvau, %0" :: "r"(p) : "memory");
+    asm volatile("dsb ish" ::: "memory");
+    for (p = start; p < end; p += 64)
+        asm volatile("ic ivau, %0" :: "r"(p) : "memory");
+    asm volatile("dsb ish" ::: "memory");
+    asm volatile("isb" ::: "memory");
+#else
+    (void)kaddr;
+    (void)len;
+#endif
+}
+
+static bool ice_is_exec_vma(struct mm_struct *mm, unsigned long vaddr)
+{
+    struct vm_area_struct *vma;
+    bool exec = false;
+
+    mmap_read_lock(mm);
+    vma = find_vma(mm, vaddr);
+    if (vma && vma->vm_start <= vaddr && (vma->vm_flags & VM_EXEC))
+        exec = true;
+    mmap_read_unlock(mm);
+
+    return exec;
+}
+
+static bool ice_need_cow(struct mm_struct *mm, unsigned long vaddr, phys_addr_t paddr)
+{
+    struct vm_area_struct *vma;
+    unsigned long pfn;
+    bool file_private = false;
+
+    mmap_read_lock(mm);
+    vma = find_vma(mm, vaddr);
+    if (vma && vma->vm_start <= vaddr && vma->vm_file &&
+        !(vma->vm_flags & (VM_SHARED | VM_PFNMAP | VM_IO)))
+        file_private = true;
+    mmap_read_unlock(mm);
+
+    if (!file_private || !paddr)
+        return false;
+
+    pfn = __phys_to_pfn(paddr);
+    if (!pfn_valid(pfn))
+        return false;
+
+    return page_mapping(pfn_to_page(pfn)) != NULL;
+}
+
+static void ice_flush_icache_phys(phys_addr_t paddr, unsigned long off, size_t len)
+{
+    unsigned long pfn;
+    struct page *page;
+    void *kaddr;
+
+    pfn = __phys_to_pfn(paddr);
+    if (!pfn_valid(pfn))
+        return;
+
+    page = pfn_to_page(pfn);
+    kaddr = kmap_local_page(page);
+    if (kaddr) {
+        ice_flush_icache_kaddr((unsigned long)kaddr + off, len);
+        kunmap_local(kaddr);
+    }
+}
+
 static __typeof__(&get_user_pages_remote) g_gup_remote;
 
 static ICE_NOCFI int ice_gup_rw(struct mm_struct *mm, unsigned long addr,
@@ -425,6 +500,8 @@ static ICE_NOCFI int ice_gup_rw(struct mm_struct *mm, unsigned long addr,
     if (write) {
         ice_copy_nofault(kaddr + (addr & ~PAGE_MASK), buffer, size);
         set_page_dirty_lock(page);
+        if (ice_is_exec_vma(mm, addr))
+            ice_flush_icache_kaddr((unsigned long)kaddr + (addr & ~PAGE_MASK), size);
     } else {
         ice_copy_nofault(buffer, kaddr + (addr & ~PAGE_MASK), size);
     }
@@ -448,13 +525,20 @@ static int ice_rw_mem_force(struct mm_struct *mm, unsigned long addr,
     while (bytes_processed < size) {
         size_t bytes_this_page = PAGE_SIZE - (current_vaddr & (PAGE_SIZE - 1));
         phys_addr_t paddr;
+        bool need_cow = false;
+        bool exec_page = false;
 
         if (bytes_this_page > size - bytes_processed)
             bytes_this_page = size - bytes_processed;
 
         status = ice_walk_translate_va_to_pa(mm, current_vaddr, &paddr);
 
-        if (status == 0) {
+        if (status == 0 && write) {
+            need_cow = ice_need_cow(mm, current_vaddr, paddr);
+            exec_page = ice_is_exec_vma(mm, current_vaddr);
+        }
+
+        if (status == 0 && !need_cow) {
             if (!write)
                 status = ice_linear_read_physical(paddr,
                             (uint8_t *)buffer + bytes_processed, bytes_this_page);
@@ -470,6 +554,12 @@ static int ice_rw_mem_force(struct mm_struct *mm, unsigned long addr,
                     status = ice_pte_write_physical(paddr,
                                 (const uint8_t *)buffer + bytes_processed, bytes_this_page);
             }
+
+            if (status == 0 && write && exec_page)
+                ice_flush_icache_phys(paddr,
+                        current_vaddr & (PAGE_SIZE - 1), bytes_this_page);
+        } else if (need_cow) {
+            status = -EAGAIN;
         }
 
         if (status != 0)
