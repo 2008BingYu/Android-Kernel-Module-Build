@@ -23,8 +23,9 @@
 #include "ice_sym.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
-typedef int (*ice_twa_fn)(struct task_struct *, struct callback_head *, int);
-#define ICE_TWA_RESUME 1
+typedef int (*ice_twa_fn)(struct task_struct *, struct callback_head *,
+                          enum task_work_notify_mode);
+#define ICE_TWA_RESUME TWA_RESUME
 #else
 typedef bool (*ice_twa_fn)(struct task_struct *, struct callback_head *, bool);
 #define ICE_TWA_RESUME true
@@ -156,7 +157,7 @@ struct ice_regs_req {
     REGS_IO ri;
 };
 
-static void ice_regs_apply(struct callback_head *work)
+static ICE_NOCFI void ice_regs_apply(struct callback_head *work)
 {
     struct ice_regs_req *req = container_of(work, struct ice_regs_req, work);
     struct pt_regs *r = ice_task_pt_regs(current);
@@ -168,7 +169,7 @@ static void ice_regs_apply(struct callback_head *work)
     module_put(THIS_MODULE);
 }
 
-int ice_set_regs(REGS_IO *ri)
+ICE_NOCFI int ice_set_regs(REGS_IO *ri)
 {
     struct task_struct *t;
     struct ice_regs_req *req;
@@ -223,8 +224,8 @@ typedef pgprot_t (*ice_vm_prot_fn)(unsigned long);
 
 static ice_vm_prot_fn g_vm_get_page_prot;
 
-static void ice_vma_enable_exec(struct mm_struct *mm, unsigned long addr,
-                                unsigned long len)
+static ICE_NOCFI void ice_vma_enable_exec(struct mm_struct *mm, unsigned long addr,
+                                          unsigned long len)
 {
     struct vm_area_struct *vma;
     unsigned long end = addr + len;
@@ -245,7 +246,7 @@ static void ice_vma_enable_exec(struct mm_struct *mm, unsigned long addr,
     mmap_write_unlock(mm);
 }
 
-static void ice_mmap_apply(struct work_struct *work)
+static ICE_NOCFI void ice_mmap_apply(struct work_struct *work)
 {
     struct ice_mmap_req *req = container_of(work, struct ice_mmap_req, work);
     unsigned long prot = req->prot & (PROT_READ | PROT_WRITE);
@@ -276,7 +277,7 @@ static void ice_mmap_apply(struct work_struct *work)
     complete(&req->done);
 }
 
-int ice_mmap_remote(MMAP_IO *mi)
+ICE_NOCFI int ice_mmap_remote(MMAP_IO *mi)
 {
     struct ice_mmap_req *req;
     struct mm_struct *mm;
