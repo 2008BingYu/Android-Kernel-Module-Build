@@ -36,15 +36,50 @@ static ice_twa_fn  g_task_work_add;
 static ice_mm_fn   g_kthread_use_mm;
 static ice_mm_fn   g_kthread_unuse_mm;
 
+/*
+ * sizeof(struct pt_regs) 随内核配置变化（CONFIG_ARM_SDE_INTERFACE 加 sdei_ttbr1，
+ * CONFIG_DEBUG_LOCK_ALLOC / CONFIG_RCU 加尾部字段），模块编译头算出的偏移不一定
+ * 和真机内核一致。这里不依赖 sizeof，从栈顶往回找满足下列全部条件的那一帧：
+ *   pstate 是合法 SPSR（EL0t）、pc 4 字节对齐的用户代码地址、
+ *   sp 16 字节对齐的用户地址、lr 4 字节对齐的用户地址。
+ */
+static inline bool ice_regs_sane(const struct pt_regs *r)
+{
+    u64 ps = r->pstate;
+    u64 pc = r->pc;
+    u64 sp = r->sp;
+    u64 lr = r->regs[30];
+
+    if (ps >= 0x400 || (ps & 0xF) != 0)
+        return false;
+    if (pc < 0x1000 || pc >= (1ULL << 48) || (pc & 3) != 0)
+        return false;
+    if (sp >= (1ULL << 48) || (sp & 0xF) != 0)
+        return false;
+    if (lr >= (1ULL << 48) || (lr & 3) != 0)
+        return false;
+    return true;
+}
+
 static inline struct pt_regs *ice_task_pt_regs(struct task_struct *t)
 {
     void *stack = task_stack_page(t);
+    unsigned long end;
+    unsigned long d;
 
     if (!stack)
         return NULL;
 
-    return (struct pt_regs *)((unsigned long)stack + THREAD_SIZE - 16
-                              - sizeof(struct pt_regs));
+    end = (unsigned long)stack + THREAD_SIZE - 16;
+
+    for (d = 0x118; d <= 0x1A0; d += 8) {
+        struct pt_regs *r = (struct pt_regs *)(end - d);
+
+        if (ice_regs_sane(r))
+            return r;
+    }
+
+    return NULL;
 }
 
 static struct task_struct *ice_get_task(pid_t pid, pid_t tid)
