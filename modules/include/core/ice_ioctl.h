@@ -10,7 +10,10 @@
     X(OP_MODULE_BASE,  0x802)    \
     X(OP_READ_MEM,     0x803)    \
     X(OP_WRITE_MEM,    0x804)    \
-    X(OP_TOUCH,        0x805)
+    X(OP_TOUCH,        0x805)    \
+    X(OP_GET_REGS,     0x806)    \
+    X(OP_SET_REGS,     0x807)    \
+    X(OP_MMAP_REMOTE,  0x808)
 
 enum ice_ops {
 #define ICE_OP_ENUM(name, val) name = val,
@@ -71,6 +74,24 @@ typedef struct _TOUCH_IO {
     int       x_max;
     int       y_max;
 } TOUCH_IO;
+
+/* x0..x7 + pc/sp/lr/pstate，全部固定宽度，避免 32/64 位填充差异 */
+typedef struct _REGS_IO {
+    int32_t   pid;
+    int32_t   tid;
+    uint64_t  pc;
+    uint64_t  sp;
+    uint64_t  lr;
+    uint64_t  pstate;
+    uint64_t  x[8];
+} REGS_IO;
+
+typedef struct _MMAP_IO {
+    int32_t   pid;
+    int32_t   prot;
+    uint64_t  len;
+    uint64_t  addr;
+} MMAP_IO;
 
 typedef struct _ICE_FILE_CTX {
     bool authorized;

@@ -19,6 +19,7 @@
 #include "ice_ioctl.h"
 #include "ice_device.h"
 #include "ice_mem.h"
+#include "ice_regs.h"
 #include "ice_touch.h"
 
 static const char g_secret_key[] = "IceDriver2026";
@@ -121,6 +122,8 @@ long ice_local_ioctl(unsigned int cmd, unsigned long arg)
     GET_PID      gp;
     MODULE_BASE  mb;
     TOUCH_IO     touch;
+    REGS_IO      ri;
+    MMAP_IO      mi;
     char         name_buf[256];
     char         user_key[0x100];
     unsigned long user_name;
@@ -205,6 +208,31 @@ long ice_local_ioctl(unsigned int cmd, unsigned long arg)
         if (copy_from_user(&cm, (void __user *)arg, sizeof(cm)))
             return -EFAULT;
         return ice_write_mem(&cm);
+
+    case OP_GET_REGS:
+        if (copy_from_user(&ri, (void __user *)arg, sizeof(ri)))
+            return -EFAULT;
+        ret = ice_get_regs(&ri);
+        if (ret)
+            return ret;
+        if (copy_to_user((void __user *)arg, &ri, sizeof(ri)))
+            return -EFAULT;
+        return 0;
+
+    case OP_SET_REGS:
+        if (copy_from_user(&ri, (void __user *)arg, sizeof(ri)))
+            return -EFAULT;
+        return ice_set_regs(&ri);
+
+    case OP_MMAP_REMOTE:
+        if (copy_from_user(&mi, (void __user *)arg, sizeof(mi)))
+            return -EFAULT;
+        ret = ice_mmap_remote(&mi);
+        if (ret)
+            return ret;
+        if (copy_to_user((void __user *)arg, &mi, sizeof(mi)))
+            return -EFAULT;
+        return 0;
 
     case OP_TOUCH:
         if (copy_from_user(&touch, (void __user *)arg, sizeof(touch)))

@@ -7,6 +7,7 @@ IceDriver-y := \
     src/core/ice_sym.o \
     src/mem/ice_mem.o \
     src/mem/ice_module.o \
+    src/mem/ice_regs.o \
     src/input/ice_touch.o
 
 ccflags-y += -I$(src)/include
