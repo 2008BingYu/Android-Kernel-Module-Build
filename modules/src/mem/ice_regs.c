@@ -219,21 +219,49 @@ struct ice_mmap_req {
     int ret;
 };
 
+typedef pgprot_t (*ice_vm_prot_fn)(unsigned long);
+
+static ice_vm_prot_fn g_vm_get_page_prot;
+
+static void ice_vma_enable_exec(struct mm_struct *mm, unsigned long addr,
+                                unsigned long len)
+{
+    struct vm_area_struct *vma;
+    unsigned long end = addr + len;
+
+    if (!g_vm_get_page_prot)
+        return;
+
+    mmap_write_lock(mm);
+    vma = find_vma(mm, addr);
+    if (vma && vma->vm_start <= addr && vma->vm_end >= end) {
+        vma->vm_flags |= VM_EXEC | VM_MAYEXEC;
+        vma->vm_page_prot = g_vm_get_page_prot(vma->vm_flags);
+    }
+    mmap_write_unlock(mm);
+}
+
 static void ice_mmap_apply(struct work_struct *work)
 {
     struct ice_mmap_req *req = container_of(work, struct ice_mmap_req, work);
+    unsigned long prot = req->prot & (PROT_READ | PROT_WRITE);
     unsigned long addr;
 
     if (g_kthread_use_mm)
         g_kthread_use_mm(req->mm);
 
-    addr = vm_mmap(NULL, 0, req->len, req->prot,
+    if (!prot)
+        prot = PROT_READ;
+
+    addr = vm_mmap(NULL, 0, req->len, prot,
                    MAP_PRIVATE | MAP_ANONYMOUS, 0);
 
     if (IS_ERR_VALUE(addr)) {
         req->ret = (int)addr;
         req->addr = 0;
     } else {
+        if (req->prot & PROT_EXEC)
+            ice_vma_enable_exec(req->mm, addr, req->len);
         req->ret = 0;
         req->addr = addr;
     }
@@ -305,10 +333,12 @@ int ice_regs_init(void)
     g_task_work_add    = (ice_twa_fn)ice_sym_lookup("task_work_add");
     g_kthread_use_mm   = (ice_mm_fn)ice_sym_lookup("kthread_use_mm");
     g_kthread_unuse_mm = (ice_mm_fn)ice_sym_lookup("kthread_unuse_mm");
+    g_vm_get_page_prot = (ice_vm_prot_fn)ice_sym_lookup("vm_get_page_prot");
 
-    pr_info("[IceDriver] regs: task_work_add=%s use_mm=%s\n",
+    pr_info("[IceDriver] regs: task_work_add=%s use_mm=%s exec=%s\n",
             g_task_work_add ? "ok" : "missing",
-            (g_kthread_use_mm && g_kthread_unuse_mm) ? "ok" : "missing");
+            (g_kthread_use_mm && g_kthread_unuse_mm) ? "ok" : "missing",
+            g_vm_get_page_prot ? "ok" : "missing");
 
     return 0;
 }
@@ -318,4 +348,5 @@ void ice_regs_exit(void)
     g_task_work_add    = NULL;
     g_kthread_use_mm   = NULL;
     g_kthread_unuse_mm = NULL;
+    g_vm_get_page_prot = NULL;
 }
