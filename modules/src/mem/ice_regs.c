@@ -235,7 +235,11 @@ static void ice_vma_enable_exec(struct mm_struct *mm, unsigned long addr,
     mmap_write_lock(mm);
     vma = find_vma(mm, addr);
     if (vma && vma->vm_start <= addr && vma->vm_end >= end) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+        vm_flags_set(vma, VM_EXEC | VM_MAYEXEC);
+#else
         vma->vm_flags |= VM_EXEC | VM_MAYEXEC;
+#endif
         vma->vm_page_prot = g_vm_get_page_prot(vma->vm_flags);
     }
     mmap_write_unlock(mm);
