@@ -79,7 +79,7 @@ typedef struct _REGS_IO {
     int32_t   pid;
     int32_t   tid;
     int32_t   timeout_ms;
-    int32_t   reserved;
+    int32_t   flags;
     uint64_t  pc;
     uint64_t  sp;
     uint64_t  pstate;
@@ -103,6 +103,9 @@ typedef struct _WAIT_IO {
     uint64_t  pc;
     uint64_t  x0;
 } WAIT_IO;
+
+#define REGS_FLAG_CALL    0x1
+#define REGS_FLAG_SYSCALL 0x2
 
 typedef struct _ICE_FILE_CTX {
     bool authorized;

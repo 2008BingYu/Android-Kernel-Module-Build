@@ -584,6 +584,22 @@ static int ice_rw_mem_force(struct mm_struct *mm, unsigned long addr,
     return (bytes_done == 0) ? status : (int)bytes_done;
 }
 
+int ice_write_remote(struct mm_struct *mm, unsigned long addr,
+                     const void *buf, size_t size)
+{
+    int ret;
+
+    if (!mm || !buf || !size)
+        return -EINVAL;
+
+    ret = ice_rw_mem_force(mm, addr, (void *)buf, size, true);
+    if (ret == (int)size)
+        return 0;
+    if (ret < 0)
+        return ret;
+    return -EFAULT;
+}
+
 int ice_read_mem(COPY_MEMORY *cm)
 {
     struct mm_struct *mm;

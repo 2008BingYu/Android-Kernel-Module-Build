@@ -3,6 +3,9 @@
 #include <linux/sched.h>
 #include <linux/sched/task.h>
 #include <linux/sched/task_stack.h>
+#include <linux/sched/mm.h>
+#include <linux/mman.h>
+#include <linux/workqueue.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/completion.h>
@@ -21,6 +24,7 @@
 #include "ice_ioctl.h"
 #include "ice_regs.h"
 #include "ice_sym.h"
+#include "ice_mem.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
 typedef int (*ice_twa_fn)(struct task_struct *, struct callback_head *,
@@ -42,6 +46,15 @@ static ice_twa_fn           g_task_work_add;
 static ice_fpsimd_fn        g_fpsimd_preserve;
 static ice_fpsimd_update_fn g_fpsimd_update;
 
+typedef void (*ice_mm_fn)(struct mm_struct *);
+typedef pgprot_t (*ice_vm_prot_fn)(unsigned long);
+typedef int (*ice_munmap_fn)(unsigned long, size_t);
+
+static ice_mm_fn      g_kthread_use_mm;
+static ice_mm_fn      g_kthread_unuse_mm;
+static ice_vm_prot_fn g_vm_get_page_prot;
+static ice_munmap_fn  g_vm_munmap;
+
 static struct task_struct *ice_get_task(pid_t pid, pid_t tid)
 {
     struct task_struct *t;
@@ -59,6 +72,20 @@ static struct task_struct *ice_get_task(pid_t pid, pid_t tid)
     rcu_read_unlock();
 
     return t;
+}
+
+static struct mm_struct *ice_get_mm(pid_t pid)
+{
+    struct task_struct *t;
+    struct mm_struct *mm;
+
+    t = ice_get_task(pid, 0);
+    if (!t)
+        return NULL;
+
+    mm = get_task_mm(t);
+    put_task_struct(t);
+    return mm;
 }
 
 static void ice_fpsimd_save(REGS_IO *ri, struct task_struct *t)
@@ -161,7 +188,19 @@ static ICE_NOCFI void ice_regs_apply(struct callback_head *work)
     ice_regs_req_put(req);
 }
 
+static int ice_remote_call_internal(REGS_IO *ri);
+static int ice_regs_request_raw(REGS_IO *ri, bool write);
+
 static int ice_regs_request(REGS_IO *ri, bool write)
+{
+    if (!ri || ri->pid <= 0)
+        return -EINVAL;
+    if (write && (ri->flags & (REGS_FLAG_CALL | REGS_FLAG_SYSCALL)))
+        return ice_remote_call_internal(ri);
+    return ice_regs_request_raw(ri, write);
+}
+
+static int ice_regs_request_raw(REGS_IO *ri, bool write)
 {
     struct task_struct *t;
     struct ice_regs_req *req;
@@ -169,8 +208,6 @@ static int ice_regs_request(REGS_IO *ri, bool write)
     long left;
     int ret;
 
-    if (!ri || ri->pid <= 0)
-        return -EINVAL;
     if (!g_task_work_add)
         return -ENOSYS;
 
@@ -312,16 +349,334 @@ ICE_NOCFI int ice_wait_remote(WAIT_IO *wi)
     }
 }
 
+struct ice_map_work {
+    struct work_struct work;
+    struct completion done;
+    struct mm_struct *mm;
+    unsigned long len;
+    unsigned long prot;
+    unsigned long addr;
+    int ret;
+};
+
+static ICE_NOCFI void ice_vma_enable_exec(struct mm_struct *mm, unsigned long addr,
+                                          unsigned long len)
+{
+    struct vm_area_struct *vma;
+    unsigned long end = addr + len;
+
+    if (!g_vm_get_page_prot)
+        return;
+
+    mmap_write_lock(mm);
+    vma = find_vma(mm, addr);
+    if (vma && vma->vm_start <= addr && vma->vm_end >= end) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+        vm_flags_set(vma, VM_EXEC | VM_MAYEXEC);
+#else
+        vma->vm_flags |= VM_EXEC | VM_MAYEXEC;
+#endif
+        vma->vm_page_prot = g_vm_get_page_prot(vma->vm_flags);
+    }
+    mmap_write_unlock(mm);
+}
+
+static ICE_NOCFI void ice_map_work_fn(struct work_struct *work)
+{
+    struct ice_map_work *w = container_of(work, struct ice_map_work, work);
+    unsigned long prot = w->prot & (PROT_READ | PROT_WRITE);
+
+    if (g_kthread_use_mm)
+        g_kthread_use_mm(w->mm);
+
+    if (!prot)
+        prot = PROT_READ;
+
+    w->addr = vm_mmap(NULL, 0, w->len, prot,
+                      MAP_PRIVATE | MAP_ANONYMOUS, 0);
+    if (IS_ERR_VALUE(w->addr)) {
+        w->ret = (int)w->addr;
+        w->addr = 0;
+    } else {
+        if (w->prot & PROT_EXEC)
+            ice_vma_enable_exec(w->mm, w->addr, w->len);
+        w->ret = 0;
+    }
+
+    if (g_kthread_unuse_mm)
+        g_kthread_unuse_mm(w->mm);
+
+    complete(&w->done);
+}
+
+static int ice_do_map(struct mm_struct *mm, unsigned long len,
+                      unsigned long prot, unsigned long *out)
+{
+    struct ice_map_work *w;
+    int ret;
+
+    if (!out || !mm || !len)
+        return -EINVAL;
+    if (!g_kthread_use_mm || !g_kthread_unuse_mm)
+        return -ENOSYS;
+    if (!try_module_get(THIS_MODULE))
+        return -ENODEV;
+
+    *out = 0;
+    w = kzalloc(sizeof(*w), GFP_KERNEL);
+    if (!w) {
+        module_put(THIS_MODULE);
+        return -ENOMEM;
+    }
+
+    w->mm   = mm;
+    w->len  = PAGE_ALIGN(len);
+    w->prot = prot;
+    init_completion(&w->done);
+    INIT_WORK(&w->work, ice_map_work_fn);
+
+    if (!queue_work_on(WORK_CPU_UNBOUND, system_wq, &w->work)) {
+        kfree(w);
+        module_put(THIS_MODULE);
+        return -EBUSY;
+    }
+
+    wait_for_completion(&w->done);
+    ret = w->ret;
+    if (!ret)
+        *out = w->addr;
+
+    kfree(w);
+    module_put(THIS_MODULE);
+    return ret;
+}
+
+struct ice_unmap_work {
+    struct work_struct work;
+    struct completion done;
+    struct mm_struct *mm;
+    unsigned long addr;
+    unsigned long len;
+    int ret;
+};
+
+static ICE_NOCFI void ice_unmap_work_fn(struct work_struct *work)
+{
+    struct ice_unmap_work *w = container_of(work, struct ice_unmap_work, work);
+
+    if (g_kthread_use_mm)
+        g_kthread_use_mm(w->mm);
+
+    w->ret = g_vm_munmap ? g_vm_munmap(w->addr, w->len) : -ENOSYS;
+
+    if (g_kthread_unuse_mm)
+        g_kthread_unuse_mm(w->mm);
+
+    complete(&w->done);
+}
+
+static int ice_do_unmap(struct mm_struct *mm, unsigned long addr, unsigned long len)
+{
+    struct ice_unmap_work *w;
+    int ret;
+
+    if (!mm || !addr || !len)
+        return -EINVAL;
+    if (!g_kthread_use_mm || !g_kthread_unuse_mm)
+        return -ENOSYS;
+    if (!g_vm_munmap)
+        return -ENOSYS;
+    if (!try_module_get(THIS_MODULE))
+        return -ENODEV;
+
+    w = kzalloc(sizeof(*w), GFP_KERNEL);
+    if (!w) {
+        module_put(THIS_MODULE);
+        return -ENOMEM;
+    }
+
+    w->mm   = mm;
+    w->addr = addr;
+    w->len  = PAGE_ALIGN(len);
+    w->ret  = -EINPROGRESS;
+    init_completion(&w->done);
+    INIT_WORK(&w->work, ice_unmap_work_fn);
+
+    if (!queue_work_on(WORK_CPU_UNBOUND, system_wq, &w->work)) {
+        kfree(w);
+        module_put(THIS_MODULE);
+        return -EBUSY;
+    }
+
+    wait_for_completion(&w->done);
+    ret = w->ret;
+    kfree(w);
+    module_put(THIS_MODULE);
+    return ret;
+}
+
+static const unsigned char ice_stub_code[12] = {
+    0x00, 0x00, 0x00, 0x14,
+    0x01, 0x00, 0x00, 0xD4,
+    0xC0, 0x03, 0x5F, 0xD6,
+};
+
+static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
+{
+    struct mm_struct *mm;
+    unsigned long page = 0;
+    unsigned long park, svc;
+    REGS_IO orig, call, regs;
+    unsigned int timeout;
+    unsigned long deadline;
+    int ret, i;
+    bool is_syscall;
+
+    if (!ri || ri->pid <= 0 || !ri->pc)
+        return -EINVAL;
+
+    is_syscall = (ri->flags & REGS_FLAG_SYSCALL) != 0;
+
+    timeout = ri->timeout_ms > 0 ? (unsigned int)ri->timeout_ms : 3000;
+    if (timeout > 60000)
+        timeout = 60000;
+
+    mm = ice_get_mm(ri->pid);
+    if (!mm)
+        return -ESRCH;
+
+    ret = ice_do_map(mm, PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, &page);
+    if (ret) {
+        mmput(mm);
+        return ret;
+    }
+
+    park = page;
+    svc  = page + 8;
+
+    ret = ice_write_remote(mm, page, ice_stub_code, sizeof(ice_stub_code));
+    if (ret)
+        goto out_unmap;
+
+    memset(&orig, 0, sizeof(orig));
+    orig.pid = ri->pid;
+    orig.tid = ri->tid;
+    orig.timeout_ms = timeout;
+    ret = ice_get_regs(&orig);
+    if (ret)
+        goto out_unmap;
+
+    call = orig;
+    if (is_syscall) {
+        call.x[8] = ri->pc;
+        for (i = 0; i < 6 && i < 31; i++)
+            call.x[i] = ri->x[i];
+        call.pc = svc;
+    } else {
+        for (i = 0; i < 8 && i < 31; i++)
+            call.x[i] = ri->x[i];
+        call.pc = ri->pc;
+    }
+    call.x[30] = park;
+    call.timeout_ms = (int)timeout;
+
+    ret = ice_regs_request_raw(&call, true);
+    if (ret) {
+        orig.timeout_ms = 1000;
+        ice_regs_request_raw(&orig, true);
+        goto out_unmap;
+    }
+
+    deadline = jiffies + msecs_to_jiffies(timeout);
+    ret = -ETIMEDOUT;
+
+    for (;;) {
+        struct task_struct *t;
+        long remain_ms;
+        int slice;
+        int gr;
+
+        t = ice_get_task(ri->pid, ri->tid);
+        if (!t) {
+            ret = -ESRCH;
+            break;
+        }
+        if (READ_ONCE(t->exit_state)) {
+            put_task_struct(t);
+            ret = -ESRCH;
+            break;
+        }
+        put_task_struct(t);
+
+        if (time_after_eq(jiffies, deadline))
+            remain_ms = 0;
+        else
+            remain_ms = (long)jiffies_to_msecs(deadline - jiffies);
+        slice = remain_ms > 50 ? 50 : (int)remain_ms;
+        if (slice < 1)
+            slice = 1;
+
+        memset(&regs, 0, sizeof(regs));
+        regs.pid = ri->pid;
+        regs.tid = ri->tid;
+        regs.timeout_ms = slice;
+
+        gr = ice_regs_request_raw(&regs, false);
+        if (gr == -ESRCH) {
+            ret = -ESRCH;
+            break;
+        }
+        if (gr == 0 && regs.pc == park) {
+            ri->x[0] = regs.x[0];
+            ret = 0;
+            break;
+        }
+
+        if (time_after_eq(jiffies, deadline)) {
+            ret = -ETIMEDOUT;
+            break;
+        }
+        if (signal_pending(current)) {
+            ret = -ERESTARTSYS;
+            break;
+        }
+        msleep_interruptible(2);
+    }
+
+    orig.timeout_ms = 1000;
+    {
+        int rr = ice_regs_request_raw(&orig, true);
+        if (ret == 0 && rr)
+            ret = rr;
+    }
+
+out_unmap:
+    {
+        int ur = ice_do_unmap(mm, page, PAGE_SIZE);
+        if (ret == 0 && ur)
+            ret = ur;
+    }
+    mmput(mm);
+    return ret;
+}
+
 int ice_regs_init(void)
 {
     g_task_work_add   = (ice_twa_fn)ice_sym_lookup("task_work_add");
     g_fpsimd_preserve = (ice_fpsimd_fn)ice_sym_lookup("fpsimd_preserve_current_state");
     g_fpsimd_update   = (ice_fpsimd_update_fn)ice_sym_lookup("fpsimd_update_current_state");
+    g_kthread_use_mm   = (ice_mm_fn)ice_sym_lookup("kthread_use_mm");
+    g_kthread_unuse_mm = (ice_mm_fn)ice_sym_lookup("kthread_unuse_mm");
+    g_vm_get_page_prot = (ice_vm_prot_fn)ice_sym_lookup("vm_get_page_prot");
+    g_vm_munmap        = (ice_munmap_fn)ice_sym_lookup("vm_munmap");
 
-    pr_info("[IceDriver] regs: task_work_add=%s fpsimd=%s/%s\n",
+    pr_info("[IceDriver] regs: task_work_add=%s fpsimd=%s/%s use_mm=%s vm_munmap=%s exec=%s\n",
             g_task_work_add ? "ok" : "missing",
             g_fpsimd_preserve ? "ok" : "missing",
-            g_fpsimd_update ? "ok" : "missing");
+            g_fpsimd_update ? "ok" : "missing",
+            (g_kthread_use_mm && g_kthread_unuse_mm) ? "ok" : "missing",
+            g_vm_munmap ? "ok" : "missing",
+            g_vm_get_page_prot ? "ok" : "missing");
 
     return 0;
 }
@@ -331,4 +686,8 @@ void ice_regs_exit(void)
     g_task_work_add   = NULL;
     g_fpsimd_preserve = NULL;
     g_fpsimd_update   = NULL;
+    g_kthread_use_mm   = NULL;
+    g_kthread_unuse_mm = NULL;
+    g_vm_get_page_prot = NULL;
+    g_vm_munmap        = NULL;
 }
