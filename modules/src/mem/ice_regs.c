@@ -673,6 +673,10 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     if (ret)
         goto out_unmap;
 
+    ctx->saved.pid = ri->pid;
+    ctx->saved.tid = ri->tid;
+    ctx->saved.timeout_ms = 1000;
+
     deadline = jiffies + msecs_to_jiffies(timeout);
     ret = -ETIMEDOUT;
 
