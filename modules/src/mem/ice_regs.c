@@ -521,12 +521,18 @@ static const unsigned char ice_stub_code[12] = {
     0xC0, 0x03, 0x5F, 0xD6,
 };
 
+struct ice_call_ctx {
+    REGS_IO orig;
+    REGS_IO call;
+    REGS_IO regs;
+};
+
 static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
 {
+    struct ice_call_ctx *ctx;
     struct mm_struct *mm;
     unsigned long page = 0;
     unsigned long park, svc;
-    REGS_IO orig, call, regs;
     unsigned int timeout;
     unsigned long deadline;
     int ret, i;
@@ -541,15 +547,19 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     if (timeout > 60000)
         timeout = 60000;
 
+    ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+    if (!ctx)
+        return -ENOMEM;
+
     mm = ice_get_mm(ri->pid);
-    if (!mm)
+    if (!mm) {
+        kfree(ctx);
         return -ESRCH;
+    }
 
     ret = ice_do_map(mm, PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, &page);
-    if (ret) {
-        mmput(mm);
-        return ret;
-    }
+    if (ret)
+        goto out_mm;
 
     park = page;
     svc  = page + 8;
@@ -558,32 +568,31 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     if (ret)
         goto out_unmap;
 
-    memset(&orig, 0, sizeof(orig));
-    orig.pid = ri->pid;
-    orig.tid = ri->tid;
-    orig.timeout_ms = timeout;
-    ret = ice_get_regs(&orig);
+    ctx->orig.pid = ri->pid;
+    ctx->orig.tid = ri->tid;
+    ctx->orig.timeout_ms = timeout;
+    ret = ice_regs_request_raw(&ctx->orig, false);
     if (ret)
         goto out_unmap;
 
-    call = orig;
+    ctx->call = ctx->orig;
     if (is_syscall) {
-        call.x[8] = ri->pc;
+        ctx->call.x[8] = ri->pc;
         for (i = 0; i < 6 && i < 31; i++)
-            call.x[i] = ri->x[i];
-        call.pc = svc;
+            ctx->call.x[i] = ri->x[i];
+        ctx->call.pc = svc;
     } else {
         for (i = 0; i < 8 && i < 31; i++)
-            call.x[i] = ri->x[i];
-        call.pc = ri->pc;
+            ctx->call.x[i] = ri->x[i];
+        ctx->call.pc = ri->pc;
     }
-    call.x[30] = park;
-    call.timeout_ms = (int)timeout;
+    ctx->call.x[30] = park;
+    ctx->call.timeout_ms = (int)timeout;
 
-    ret = ice_regs_request_raw(&call, true);
+    ret = ice_regs_request_raw(&ctx->call, true);
     if (ret) {
-        orig.timeout_ms = 1000;
-        ice_regs_request_raw(&orig, true);
+        ctx->orig.timeout_ms = 1000;
+        ice_regs_request_raw(&ctx->orig, true);
         goto out_unmap;
     }
 
@@ -616,18 +625,18 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
         if (slice < 1)
             slice = 1;
 
-        memset(&regs, 0, sizeof(regs));
-        regs.pid = ri->pid;
-        regs.tid = ri->tid;
-        regs.timeout_ms = slice;
+        memset(&ctx->regs, 0, sizeof(ctx->regs));
+        ctx->regs.pid = ri->pid;
+        ctx->regs.tid = ri->tid;
+        ctx->regs.timeout_ms = slice;
 
-        gr = ice_regs_request_raw(&regs, false);
+        gr = ice_regs_request_raw(&ctx->regs, false);
         if (gr == -ESRCH) {
             ret = -ESRCH;
             break;
         }
-        if (gr == 0 && regs.pc == park) {
-            ri->x[0] = regs.x[0];
+        if (gr == 0 && ctx->regs.pc == park) {
+            ri->x[0] = ctx->regs.x[0];
             ret = 0;
             break;
         }
@@ -643,9 +652,9 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
         msleep_interruptible(2);
     }
 
-    orig.timeout_ms = 1000;
+    ctx->orig.timeout_ms = 1000;
     {
-        int rr = ice_regs_request_raw(&orig, true);
+        int rr = ice_regs_request_raw(&ctx->orig, true);
         if (ret == 0 && rr)
             ret = rr;
     }
@@ -656,7 +665,9 @@ out_unmap:
         if (ret == 0 && ur)
             ret = ur;
     }
+out_mm:
     mmput(mm);
+    kfree(ctx);
     return ret;
 }
 
