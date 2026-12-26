@@ -123,7 +123,7 @@ long ice_local_ioctl(unsigned int cmd, unsigned long arg)
     MODULE_BASE  mb;
     TOUCH_IO     touch;
     REGS_IO      ri;
-    MMAP_IO      mi;
+    WAIT_IO      wi;
     char         name_buf[256];
     char         user_key[0x100];
     unsigned long user_name;
@@ -224,13 +224,13 @@ long ice_local_ioctl(unsigned int cmd, unsigned long arg)
             return -EFAULT;
         return ice_set_regs(&ri);
 
-    case OP_MMAP_REMOTE:
-        if (copy_from_user(&mi, (void __user *)arg, sizeof(mi)))
+    case OP_WAIT:
+        if (copy_from_user(&wi, (void __user *)arg, sizeof(wi)))
             return -EFAULT;
-        ret = ice_mmap_remote(&mi);
+        ret = ice_wait_remote(&wi);
         if (ret)
             return ret;
-        if (copy_to_user((void __user *)arg, &mi, sizeof(mi)))
+        if (copy_to_user((void __user *)arg, &wi, sizeof(wi)))
             return -EFAULT;
         return 0;
 

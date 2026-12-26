@@ -411,9 +411,10 @@ static bool ice_is_exec_vma(struct mm_struct *mm, unsigned long vaddr)
     return exec;
 }
 
-static bool ice_need_cow(struct mm_struct *mm, unsigned long vaddr)
+static bool ice_need_cow(struct mm_struct *mm, unsigned long vaddr, phys_addr_t paddr)
 {
     struct vm_area_struct *vma;
+    unsigned long pfn;
     bool file_private = false;
 
     mmap_read_lock(mm);
@@ -423,7 +424,14 @@ static bool ice_need_cow(struct mm_struct *mm, unsigned long vaddr)
         file_private = true;
     mmap_read_unlock(mm);
 
-    return file_private;
+    if (!file_private || !paddr)
+        return false;
+
+    pfn = __phys_to_pfn(paddr);
+    if (!pfn_valid(pfn))
+        return false;
+
+    return page_mapping(pfn_to_page(pfn)) != NULL;
 }
 
 static void ice_flush_icache_phys(phys_addr_t paddr, unsigned long off, size_t len)
@@ -526,7 +534,7 @@ static int ice_rw_mem_force(struct mm_struct *mm, unsigned long addr,
         status = ice_walk_translate_va_to_pa(mm, current_vaddr, &paddr);
 
         if (status == 0 && write) {
-            need_cow = ice_need_cow(mm, current_vaddr);
+            need_cow = ice_need_cow(mm, current_vaddr, paddr);
             exec_page = ice_is_exec_vma(mm, current_vaddr);
         }
 

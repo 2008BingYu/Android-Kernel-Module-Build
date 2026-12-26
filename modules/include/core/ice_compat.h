@@ -45,6 +45,8 @@
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
     #define mmap_read_lock(mm)    down_read(&(mm)->mmap_sem)
     #define mmap_read_unlock(mm)  up_read(&(mm)->mmap_sem)
+    #define mmap_write_lock(mm)   down_write(&(mm)->mmap_sem)
+    #define mmap_write_unlock(mm) up_write(&(mm)->mmap_sem)
 #endif
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 17, 0) && !defined(__TLBI_VADDR)

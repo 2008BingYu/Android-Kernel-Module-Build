@@ -34,6 +34,13 @@ unsigned long ice_sym_lookup(const char *name)
 {
     return ice_sym(name);
 }
+#else
+#define ice_sym(name) ((unsigned long)kallsyms_lookup_name(name))
+
+unsigned long ice_sym_lookup(const char *name)
+{
+    return ice_sym(name);
+}
 #endif
 
 static struct inet_protosw *g_ipw;

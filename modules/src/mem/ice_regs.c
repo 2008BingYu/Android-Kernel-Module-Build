@@ -1,21 +1,21 @@
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/sched.h>
-#include <linux/sched/mm.h>
 #include <linux/sched/task.h>
 #include <linux/sched/task_stack.h>
-#include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/completion.h>
-#include <linux/workqueue.h>
+#include <linux/jiffies.h>
+#include <linux/refcount.h>
+#include <linux/delay.h>
 #include <linux/pid.h>
 #include <linux/uaccess.h>
 #include <linux/task_work.h>
-#include <linux/mman.h>
 #include <linux/thread_info.h>
 #include <linux/version.h>
 #include <asm/ptrace.h>
+#include <asm/thread_info.h>
 
 #include "ice_compat.h"
 #include "ice_ioctl.h"
@@ -25,50 +25,22 @@
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
 typedef int (*ice_twa_fn)(struct task_struct *, struct callback_head *,
                           enum task_work_notify_mode);
-#define ICE_TWA_RESUME TWA_RESUME
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+#define ICE_TWA_FLAG TWA_SIGNAL
+#else
+#define ICE_TWA_FLAG TWA_RESUME
+#endif
 #else
 typedef bool (*ice_twa_fn)(struct task_struct *, struct callback_head *, bool);
-#define ICE_TWA_RESUME true
+#define ICE_TWA_FLAG true
 #endif
 
-typedef void (*ice_mm_fn)(struct mm_struct *);
+typedef void (*ice_fpsimd_fn)(void);
+typedef void (*ice_fpsimd_update_fn)(const struct user_fpsimd_state *);
 
-static ice_twa_fn  g_task_work_add;
-static ice_mm_fn   g_kthread_use_mm;
-static ice_mm_fn   g_kthread_unuse_mm;
-
-static inline struct pt_regs *ice_task_pt_regs(struct task_struct *t)
-{
-    unsigned long end;
-    unsigned long d;
-    void *stack = task_stack_page(t);
-
-    if (!stack)
-        return NULL;
-
-    end = (unsigned long)stack + THREAD_SIZE - 16;
-
-    for (d = 0x100; d <= 0x1C0; d += 8) {
-        struct pt_regs *r = (struct pt_regs *)(end - d);
-        u64 ps = r->pstate;
-        u64 pc = r->pc;
-        u64 sp = r->sp;
-        u64 lr = r->regs[30];
-
-        if ((ps & 0x1F) != 0)
-            continue;
-        if (pc < 0x1000 || pc >= (1ULL << 48) || (pc & 3) != 0)
-            continue;
-        if (sp >= (1ULL << 48) || (sp & 0xF) != 0)
-            continue;
-        if (lr >= (1ULL << 48) || (lr & 3) != 0)
-            continue;
-
-        return r;
-    }
-
-    return NULL;
-}
+static ice_twa_fn           g_task_work_add;
+static ice_fpsimd_fn        g_fpsimd_preserve;
+static ice_fpsimd_update_fn g_fpsimd_update;
 
 static struct task_struct *ice_get_task(pid_t pid, pid_t tid)
 {
@@ -89,93 +61,115 @@ static struct task_struct *ice_get_task(pid_t pid, pid_t tid)
     return t;
 }
 
-static struct mm_struct *ice_get_mm(pid_t pid)
+static void ice_fpsimd_save(REGS_IO *ri, struct task_struct *t)
 {
-    struct task_struct *t;
-    struct mm_struct *mm;
+    struct user_fpsimd_state *st = &t->thread.uw.fpsimd_state;
 
-    t = ice_get_task(pid, 0);
-    if (!t)
-        return NULL;
+    if (t == current && g_fpsimd_preserve)
+        g_fpsimd_preserve();
 
-    mm = get_task_mm(t);
-    put_task_struct(t);
-    return mm;
+    memcpy(ri->v, st->vregs, sizeof(ri->v));
+    ri->fpsr = st->fpsr;
+    ri->fpcr = st->fpcr;
 }
 
-static void ice_regs_save(REGS_IO *ri, const struct pt_regs *r)
+static void ice_fpsimd_load(const REGS_IO *ri, struct task_struct *t)
+{
+    struct user_fpsimd_state *st = &t->thread.uw.fpsimd_state;
+
+    if (t == current && g_fpsimd_preserve)
+        g_fpsimd_preserve();
+
+    memcpy(st->vregs, ri->v, sizeof(ri->v));
+    st->fpsr = ri->fpsr;
+    st->fpcr = ri->fpcr;
+
+    if (t == current && g_fpsimd_update)
+        g_fpsimd_update(st);
+    else
+        set_tsk_thread_flag(t, TIF_FOREIGN_FPSTATE);
+}
+
+static void ice_regs_save(REGS_IO *ri, const struct pt_regs *r, struct task_struct *t)
 {
     int i;
 
     ri->pc     = r->pc;
     ri->sp     = r->sp;
-    ri->lr     = r->regs[30];
     ri->pstate = r->pstate;
-    for (i = 0; i < 8; i++)
+    for (i = 0; i < 31; i++)
         ri->x[i] = r->regs[i];
+
+    ice_fpsimd_save(ri, t);
 }
 
-static void ice_regs_load(const REGS_IO *ri, struct pt_regs *r)
+static void ice_regs_load(const REGS_IO *ri, struct pt_regs *r, struct task_struct *t)
 {
     int i;
 
-    r->pc       = ri->pc;
-    r->sp       = ri->sp;
-    r->regs[30] = ri->lr;
+    r->pc = ri->pc;
+    r->sp = ri->sp;
     if (ri->pstate)
         r->pstate = ri->pstate;
-    for (i = 0; i < 8; i++)
+    for (i = 0; i < 31; i++)
         r->regs[i] = ri->x[i];
-}
 
-int ice_get_regs(REGS_IO *ri)
-{
-    struct task_struct *t;
-    struct pt_regs *r;
-    int ret = 0;
-
-    if (!ri)
-        return -EINVAL;
-
-    t = ice_get_task(ri->pid, ri->tid);
-    if (!t)
-        return -ESRCH;
-
-    r = ice_task_pt_regs(t);
-    if (!r) {
-        ret = -EFAULT;
-    } else {
-        ice_regs_save(ri, r);
-    }
-
-    put_task_struct(t);
-    return ret;
+    ice_fpsimd_load(ri, t);
 }
 
 struct ice_regs_req {
     struct callback_head work;
+    struct completion done;
+    refcount_t refs;
     REGS_IO ri;
+    bool write;
+    bool expired;
+    int status;
 };
+
+static void ice_regs_req_put(struct ice_regs_req *req)
+{
+    if (refcount_dec_and_test(&req->refs)) {
+        kfree(req);
+        module_put(THIS_MODULE);
+    }
+}
 
 static ICE_NOCFI void ice_regs_apply(struct callback_head *work)
 {
     struct ice_regs_req *req = container_of(work, struct ice_regs_req, work);
-    struct pt_regs *r = ice_task_pt_regs(current);
 
-    if (r)
-        ice_regs_load(&req->ri, r);
+    if (!READ_ONCE(req->expired)) {
+        struct pt_regs *r;
 
-    kfree(req);
-    module_put(THIS_MODULE);
+        if (current->flags & PF_EXITING) {
+            req->status = -ESRCH;
+            complete(&req->done);
+        } else if (!(r = task_pt_regs(current))) {
+            req->status = -EFAULT;
+            complete(&req->done);
+        } else {
+            if (req->write)
+                ice_regs_load(&req->ri, r, current);
+            else
+                ice_regs_save(&req->ri, r, current);
+            req->status = 0;
+            complete(&req->done);
+        }
+    }
+
+    ice_regs_req_put(req);
 }
 
-ICE_NOCFI int ice_set_regs(REGS_IO *ri)
+static int ice_regs_request(REGS_IO *ri, bool write)
 {
     struct task_struct *t;
     struct ice_regs_req *req;
-    int ret = 0;
+    unsigned int timeout;
+    long left;
+    int ret;
 
-    if (!ri)
+    if (!ri || ri->pid <= 0)
         return -EINVAL;
     if (!g_task_work_add)
         return -ENOSYS;
@@ -183,175 +177,158 @@ ICE_NOCFI int ice_set_regs(REGS_IO *ri)
     t = ice_get_task(ri->pid, ri->tid);
     if (!t)
         return -ESRCH;
-
-    if (!try_module_get(THIS_MODULE)) {
-        ret = -ENODEV;
-        goto out;
-    }
-
-    req = kzalloc(sizeof(*req), GFP_KERNEL);
-    if (!req) {
-        module_put(THIS_MODULE);
-        ret = -ENOMEM;
-        goto out;
-    }
-
-    memcpy(&req->ri, ri, sizeof(req->ri));
-    init_task_work(&req->work, ice_regs_apply);
-
-    if (g_task_work_add(t, &req->work, ICE_TWA_RESUME)) {
-        kfree(req);
-        module_put(THIS_MODULE);
-        ret = -EINVAL;
-    }
-
-out:
-    put_task_struct(t);
-    return ret;
-}
-
-struct ice_mmap_req {
-    struct work_struct work;
-    struct completion done;
-    struct mm_struct *mm;
-    unsigned long len;
-    unsigned long prot;
-    unsigned long addr;
-    int ret;
-};
-
-typedef pgprot_t (*ice_vm_prot_fn)(unsigned long);
-
-static ice_vm_prot_fn g_vm_get_page_prot;
-
-static ICE_NOCFI void ice_vma_enable_exec(struct mm_struct *mm, unsigned long addr,
-                                          unsigned long len)
-{
-    struct vm_area_struct *vma;
-    unsigned long end = addr + len;
-
-    if (!g_vm_get_page_prot)
-        return;
-
-    mmap_write_lock(mm);
-    vma = find_vma(mm, addr);
-    if (vma && vma->vm_start <= addr && vma->vm_end >= end) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-        vm_flags_set(vma, VM_EXEC | VM_MAYEXEC);
-#else
-        vma->vm_flags |= VM_EXEC | VM_MAYEXEC;
-#endif
-        vma->vm_page_prot = g_vm_get_page_prot(vma->vm_flags);
-    }
-    mmap_write_unlock(mm);
-}
-
-static ICE_NOCFI void ice_mmap_apply(struct work_struct *work)
-{
-    struct ice_mmap_req *req = container_of(work, struct ice_mmap_req, work);
-    unsigned long prot = req->prot & (PROT_READ | PROT_WRITE);
-    unsigned long addr;
-
-    if (g_kthread_use_mm)
-        g_kthread_use_mm(req->mm);
-
-    if (!prot)
-        prot = PROT_READ;
-
-    addr = vm_mmap(NULL, 0, req->len, prot,
-                   MAP_PRIVATE | MAP_ANONYMOUS, 0);
-
-    if (IS_ERR_VALUE(addr)) {
-        req->ret = (int)addr;
-        req->addr = 0;
-    } else {
-        if (req->prot & PROT_EXEC)
-            ice_vma_enable_exec(req->mm, addr, req->len);
-        req->ret = 0;
-        req->addr = addr;
-    }
-
-    if (g_kthread_unuse_mm)
-        g_kthread_unuse_mm(req->mm);
-
-    complete(&req->done);
-}
-
-ICE_NOCFI int ice_mmap_remote(MMAP_IO *mi)
-{
-    struct ice_mmap_req *req;
-    struct mm_struct *mm;
-    int ret;
-
-    if (!mi || mi->len == 0)
-        return -EINVAL;
-    if (!g_kthread_use_mm || !g_kthread_unuse_mm)
-        return -ENOSYS;
-    if (mi->prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC))
-        return -EINVAL;
-    if (mi->len > (1ULL << 30))
-        return -EINVAL;
-
-    mm = ice_get_mm(mi->pid);
-    if (!mm)
+    if (READ_ONCE(t->exit_state)) {
+        put_task_struct(t);
         return -ESRCH;
-
-    if (!try_module_get(THIS_MODULE)) {
-        mmput(mm);
-        return -ENODEV;
     }
 
     req = kzalloc(sizeof(*req), GFP_KERNEL);
     if (!req) {
-        module_put(THIS_MODULE);
-        mmput(mm);
+        put_task_struct(t);
         return -ENOMEM;
     }
 
-    req->mm   = mm;
-    req->len  = (unsigned long)mi->len;
-    req->prot = (unsigned long)mi->prot;
-    init_completion(&req->done);
-    INIT_WORK(&req->work, ice_mmap_apply);
-
-    if (!queue_work_on(WORK_CPU_UNBOUND, system_wq, &req->work)) {
+    if (!try_module_get(THIS_MODULE)) {
         kfree(req);
-        module_put(THIS_MODULE);
-        mmput(mm);
-        return -EBUSY;
+        put_task_struct(t);
+        return -ENODEV;
     }
 
-    wait_for_completion(&req->done);
+    req->ri = *ri;
+    req->write = write;
+    req->status = -EAGAIN;
+    init_completion(&req->done);
+    refcount_set(&req->refs, 2);
+    init_task_work(&req->work, ice_regs_apply);
 
-    ret = req->ret;
-    if (!ret)
-        mi->addr = req->addr;
+    if (g_task_work_add(t, &req->work, ICE_TWA_FLAG)) {
+        kfree(req);
+        module_put(THIS_MODULE);
+        put_task_struct(t);
+        return -EINVAL;
+    }
+    put_task_struct(t);
 
-    kfree(req);
-    module_put(THIS_MODULE);
-    mmput(mm);
+    timeout = ri->timeout_ms > 0 ? (unsigned int)ri->timeout_ms : 1000;
+    left = wait_for_completion_interruptible_timeout(&req->done,
+                                                     msecs_to_jiffies(timeout));
+
+    if (left > 0) {
+        ret = req->status;
+        if (ret == 0 && !write)
+            *ri = req->ri;
+    } else if (left == 0) {
+        WRITE_ONCE(req->expired, true);
+        ret = -ETIMEDOUT;
+    } else {
+        WRITE_ONCE(req->expired, true);
+        ret = -ERESTARTSYS;
+    }
+
+    ice_regs_req_put(req);
     return ret;
+}
+
+int ice_get_regs(REGS_IO *ri)
+{
+    return ice_regs_request(ri, false);
+}
+
+ICE_NOCFI int ice_set_regs(REGS_IO *ri)
+{
+    return ice_regs_request(ri, true);
+}
+
+ICE_NOCFI int ice_wait_remote(WAIT_IO *wi)
+{
+    unsigned long deadline;
+    int ret;
+
+    if (!wi || wi->pid <= 0)
+        return -EINVAL;
+
+    wi->status = WAIT_TIMEOUT;
+    wi->pc     = 0;
+    wi->x0     = 0;
+
+    deadline = jiffies + msecs_to_jiffies(wi->timeout_ms > 0 ? (unsigned int)wi->timeout_ms : 1000);
+
+    for (;;) {
+        struct task_struct *t;
+        REGS_IO ri;
+        long remain_ms;
+        int slice;
+
+        t = ice_get_task(wi->pid, wi->tid);
+        if (!t) {
+            wi->status = WAIT_EXITED;
+            return 0;
+        }
+        if (READ_ONCE(t->exit_state)) {
+            put_task_struct(t);
+            wi->status = WAIT_EXITED;
+            return 0;
+        }
+        put_task_struct(t);
+
+        if (time_after_eq(jiffies, deadline))
+            remain_ms = 0;
+        else
+            remain_ms = (long)jiffies_to_msecs(deadline - jiffies);
+        slice = remain_ms > 50 ? 50 : (int)remain_ms;
+        if (slice < 1)
+            slice = 1;
+
+        memset(&ri, 0, sizeof(ri));
+        ri.pid = wi->pid;
+        ri.tid = wi->tid;
+        ri.timeout_ms = slice;
+
+        ret = ice_get_regs(&ri);
+        if (ret == -ESRCH) {
+            wi->status = WAIT_EXITED;
+            return 0;
+        }
+        if (ret == -ERESTARTSYS)
+            return ret;
+
+        if (ret == 0) {
+            wi->pc = ri.pc;
+            wi->x0 = ri.x[0];
+            if (ri.pc == wi->expect_pc) {
+                wi->status = WAIT_MATCHED;
+                return 0;
+            }
+        }
+
+        if (time_after_eq(jiffies, deadline)) {
+            wi->status = WAIT_TIMEOUT;
+            return 0;
+        }
+        if (signal_pending(current))
+            return -ERESTARTSYS;
+
+        msleep_interruptible(2);
+    }
 }
 
 int ice_regs_init(void)
 {
-    g_task_work_add    = (ice_twa_fn)ice_sym_lookup("task_work_add");
-    g_kthread_use_mm   = (ice_mm_fn)ice_sym_lookup("kthread_use_mm");
-    g_kthread_unuse_mm = (ice_mm_fn)ice_sym_lookup("kthread_unuse_mm");
-    g_vm_get_page_prot = (ice_vm_prot_fn)ice_sym_lookup("vm_get_page_prot");
+    g_task_work_add   = (ice_twa_fn)ice_sym_lookup("task_work_add");
+    g_fpsimd_preserve = (ice_fpsimd_fn)ice_sym_lookup("fpsimd_preserve_current_state");
+    g_fpsimd_update   = (ice_fpsimd_update_fn)ice_sym_lookup("fpsimd_update_current_state");
 
-    pr_info("[IceDriver] regs: task_work_add=%s use_mm=%s exec=%s\n",
+    pr_info("[IceDriver] regs: task_work_add=%s fpsimd=%s/%s\n",
             g_task_work_add ? "ok" : "missing",
-            (g_kthread_use_mm && g_kthread_unuse_mm) ? "ok" : "missing",
-            g_vm_get_page_prot ? "ok" : "missing");
+            g_fpsimd_preserve ? "ok" : "missing",
+            g_fpsimd_update ? "ok" : "missing");
 
     return 0;
 }
 
 void ice_regs_exit(void)
 {
-    g_task_work_add    = NULL;
-    g_kthread_use_mm   = NULL;
-    g_kthread_unuse_mm = NULL;
-    g_vm_get_page_prot = NULL;
+    g_task_work_add   = NULL;
+    g_fpsimd_preserve = NULL;
+    g_fpsimd_update   = NULL;
 }
