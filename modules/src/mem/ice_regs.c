@@ -636,9 +636,6 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
             break;
         }
         if (gr == 0 && ctx->regs.pc == park) {
-            pr_info("[IceDriver] call: hit park=%lx svc=%lx x0=%lx origpc=%lx\n",
-                    park, svc, (unsigned long)ctx->regs.x[0],
-                    (unsigned long)ctx->orig.pc);
             ri->x[0] = ctx->regs.x[0];
             ret = 0;
             break;
