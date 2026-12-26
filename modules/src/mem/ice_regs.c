@@ -562,7 +562,7 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
         goto out_mm;
 
     park = page;
-    svc  = page + 8;
+    svc  = page + 4;
 
     ret = ice_write_remote(mm, page, ice_stub_code, sizeof(ice_stub_code));
     if (ret)
