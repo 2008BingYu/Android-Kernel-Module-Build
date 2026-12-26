@@ -150,8 +150,16 @@ struct ice_regs_req {
     refcount_t refs;
     REGS_IO ri;
     bool write;
+    bool swap;
     bool expired;
     int status;
+    int is_syscall;
+    uint64_t entry;
+    uint64_t park;
+    uint64_t nr;
+    uint64_t args[8];
+    REGS_IO saved;
+    REGS_IO call;
 };
 
 static void ice_regs_req_put(struct ice_regs_req *req)
@@ -174,6 +182,25 @@ static ICE_NOCFI void ice_regs_apply(struct callback_head *work)
             complete(&req->done);
         } else if (!(r = task_pt_regs(current))) {
             req->status = -EFAULT;
+            complete(&req->done);
+        } else if (req->swap) {
+            int i;
+
+            ice_regs_save(&req->saved, r, current);
+            req->call = req->saved;
+            if (req->is_syscall) {
+                req->call.x[8] = req->nr;
+                for (i = 0; i < 6 && i < 31; i++)
+                    req->call.x[i] = req->args[i];
+                req->call.pc = req->entry;
+            } else {
+                for (i = 0; i < 8 && i < 31; i++)
+                    req->call.x[i] = req->args[i];
+                req->call.pc = req->entry;
+            }
+            req->call.x[30] = req->park;
+            ice_regs_load(&req->call, r, current);
+            req->status = 0;
             complete(&req->done);
         } else {
             if (req->write)
@@ -254,6 +281,80 @@ static int ice_regs_request_raw(REGS_IO *ri, bool write)
         ret = req->status;
         if (ret == 0 && !write)
             *ri = req->ri;
+    } else if (left == 0) {
+        WRITE_ONCE(req->expired, true);
+        ret = -ETIMEDOUT;
+    } else {
+        WRITE_ONCE(req->expired, true);
+        ret = -ERESTARTSYS;
+    }
+
+    ice_regs_req_put(req);
+    return ret;
+}
+
+static int ice_swap_request(REGS_IO *in, uint64_t entry, uint64_t park,
+                            bool is_syscall, REGS_IO *saved_out,
+                            unsigned int timeout_ms)
+{
+    struct task_struct *t;
+    struct ice_regs_req *req;
+    long left;
+    int ret, i;
+
+    if (!in || !g_task_work_add)
+        return -ENOSYS;
+
+    t = ice_get_task(in->pid, in->tid);
+    if (!t)
+        return -ESRCH;
+    if (READ_ONCE(t->exit_state)) {
+        put_task_struct(t);
+        return -ESRCH;
+    }
+
+    req = kzalloc(sizeof(*req), GFP_KERNEL);
+    if (!req) {
+        put_task_struct(t);
+        return -ENOMEM;
+    }
+
+    if (!try_module_get(THIS_MODULE)) {
+        kfree(req);
+        put_task_struct(t);
+        return -ENODEV;
+    }
+
+    req->ri.pid = in->pid;
+    req->ri.tid = in->tid;
+    req->ri.timeout_ms = in->timeout_ms;
+    req->swap = true;
+    req->is_syscall = is_syscall ? 1 : 0;
+    req->entry = entry;
+    req->park = park;
+    req->nr = in->pc;
+    for (i = 0; i < 8; i++)
+        req->args[i] = in->x[i];
+    req->status = -EAGAIN;
+    init_completion(&req->done);
+    refcount_set(&req->refs, 2);
+    init_task_work(&req->work, ice_regs_apply);
+
+    if (g_task_work_add(t, &req->work, ICE_TWA_FLAG)) {
+        kfree(req);
+        module_put(THIS_MODULE);
+        put_task_struct(t);
+        return -EINVAL;
+    }
+    put_task_struct(t);
+
+    left = wait_for_completion_interruptible_timeout(&req->done,
+                                                     msecs_to_jiffies(timeout_ms));
+
+    if (left > 0) {
+        ret = req->status;
+        if (ret == 0 && saved_out)
+            *saved_out = req->saved;
     } else if (left == 0) {
         WRITE_ONCE(req->expired, true);
         ret = -ETIMEDOUT;
@@ -522,8 +623,7 @@ static const unsigned char ice_stub_code[12] = {
 };
 
 struct ice_call_ctx {
-    REGS_IO orig;
-    REGS_IO call;
+    REGS_IO saved;
     REGS_IO regs;
 };
 
@@ -535,7 +635,7 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     unsigned long park, svc;
     unsigned int timeout;
     unsigned long deadline;
-    int ret, i;
+    int ret;
     bool is_syscall;
 
     if (!ri || ri->pid <= 0 || !ri->pc)
@@ -568,33 +668,10 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     if (ret)
         goto out_unmap;
 
-    ctx->orig.pid = ri->pid;
-    ctx->orig.tid = ri->tid;
-    ctx->orig.timeout_ms = timeout;
-    ret = ice_regs_request_raw(&ctx->orig, false);
+    ret = ice_swap_request(ri, is_syscall ? svc : ri->pc, park,
+                           is_syscall, &ctx->saved, timeout);
     if (ret)
         goto out_unmap;
-
-    ctx->call = ctx->orig;
-    if (is_syscall) {
-        ctx->call.x[8] = ri->pc;
-        for (i = 0; i < 6 && i < 31; i++)
-            ctx->call.x[i] = ri->x[i];
-        ctx->call.pc = svc;
-    } else {
-        for (i = 0; i < 8 && i < 31; i++)
-            ctx->call.x[i] = ri->x[i];
-        ctx->call.pc = ri->pc;
-    }
-    ctx->call.x[30] = park;
-    ctx->call.timeout_ms = (int)timeout;
-
-    ret = ice_regs_request_raw(&ctx->call, true);
-    if (ret) {
-        ctx->orig.timeout_ms = 1000;
-        ice_regs_request_raw(&ctx->orig, true);
-        goto out_unmap;
-    }
 
     deadline = jiffies + msecs_to_jiffies(timeout);
     ret = -ETIMEDOUT;
@@ -652,9 +729,9 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
         msleep_interruptible(2);
     }
 
-    ctx->orig.timeout_ms = 1000;
+    ctx->saved.timeout_ms = 1000;
     {
-        int rr = ice_regs_request_raw(&ctx->orig, true);
+        int rr = ice_regs_request_raw(&ctx->saved, true);
         if (ret == 0 && rr)
             ret = rr;
     }
