@@ -222,7 +222,12 @@ long ice_local_ioctl(unsigned int cmd, unsigned long arg)
     case OP_SET_REGS:
         if (copy_from_user(&ri, (void __user *)arg, sizeof(ri)))
             return -EFAULT;
-        return ice_set_regs(&ri);
+        ret = ice_set_regs(&ri);
+        if (ret)
+            return ret;
+        if (copy_to_user((void __user *)arg, &ri, sizeof(ri)))
+            return -EFAULT;
+        return 0;
 
     case OP_WAIT:
         if (copy_from_user(&wi, (void __user *)arg, sizeof(wi)))
