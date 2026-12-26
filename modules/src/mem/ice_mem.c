@@ -431,7 +431,11 @@ static bool ice_need_cow(struct mm_struct *mm, unsigned long vaddr, phys_addr_t 
     if (!pfn_valid(pfn))
         return false;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+    return folio_mapping(page_folio(pfn_to_page(pfn))) != NULL;
+#else
     return page_mapping(pfn_to_page(pfn)) != NULL;
+#endif
 }
 
 static void ice_flush_icache_phys(phys_addr_t paddr, unsigned long off, size_t len)
