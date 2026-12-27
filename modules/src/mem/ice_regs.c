@@ -88,7 +88,7 @@ static struct mm_struct *ice_get_mm(pid_t pid)
     return mm;
 }
 
-static void ice_fpsimd_save(REGS_IO *ri, struct task_struct *t)
+static ICE_NOCFI void ice_fpsimd_save(REGS_IO *ri, struct task_struct *t)
 {
     struct user_fpsimd_state *st = &t->thread.uw.fpsimd_state;
 
@@ -100,7 +100,7 @@ static void ice_fpsimd_save(REGS_IO *ri, struct task_struct *t)
     ri->fpcr = st->fpcr;
 }
 
-static void ice_fpsimd_load(const REGS_IO *ri, struct task_struct *t)
+static ICE_NOCFI void ice_fpsimd_load(const REGS_IO *ri, struct task_struct *t)
 {
     struct user_fpsimd_state *st = &t->thread.uw.fpsimd_state;
 
@@ -216,7 +216,7 @@ static ICE_NOCFI void ice_regs_apply(struct callback_head *work)
 }
 
 static int ice_remote_call_internal(REGS_IO *ri);
-static int ice_regs_request_raw(REGS_IO *ri, bool write);
+static ICE_NOCFI int ice_regs_request_raw(REGS_IO *ri, bool write);
 
 static int ice_regs_request(REGS_IO *ri, bool write)
 {
@@ -227,7 +227,7 @@ static int ice_regs_request(REGS_IO *ri, bool write)
     return ice_regs_request_raw(ri, write);
 }
 
-static int ice_regs_request_raw(REGS_IO *ri, bool write)
+static ICE_NOCFI int ice_regs_request_raw(REGS_IO *ri, bool write)
 {
     struct task_struct *t;
     struct ice_regs_req *req;
@@ -293,7 +293,7 @@ static int ice_regs_request_raw(REGS_IO *ri, bool write)
     return ret;
 }
 
-static int ice_swap_request(REGS_IO *in, uint64_t entry, uint64_t park,
+static ICE_NOCFI int ice_swap_request(REGS_IO *in, uint64_t entry, uint64_t park,
                             bool is_syscall, REGS_IO *saved_out,
                             unsigned int timeout_ms)
 {
