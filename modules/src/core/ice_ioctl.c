@@ -14,6 +14,7 @@
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
 #include <linux/cred.h>
+#include <linux/pid.h>
 
 #include "ice_compat.h"
 #include "ice_ioctl.h"
@@ -22,7 +23,7 @@
 #include "ice_regs.h"
 #include "ice_touch.h"
 
-static const char g_secret_key[] = "IceDriver2026";
+static const char g_secret_key[] = "ICEDRIVER-2026-12-27";
 
 static ICE_FILE_CTX  g_ctx;
 static ICE_FILE_CTX *g_touch_owner;
@@ -115,11 +116,39 @@ static pid_t ice_get_pid_by_name(const char *name)
     return ret;
 }
 
+
+static pid_t ice_get_tid_by_name(pid_t pid, const char *name)
+{
+    struct task_struct *leader, *t;
+    pid_t ret = -ESRCH;
+    size_t n;
+
+    if (pid <= 0 || !name)
+        return -EINVAL;
+    n = strlen(name);
+    if (n == 0 || n >= TASK_COMM_LEN)
+        return -EINVAL;
+
+    rcu_read_lock();
+    leader = pid_task(find_vpid(pid), PIDTYPE_TGID);
+    if (leader && leader->signal) {
+        for_each_thread(leader, t) {
+            if (strncmp(t->comm, name, TASK_COMM_LEN - 1) == 0) {
+                ret = task_pid_vnr(t);
+                break;
+            }
+        }
+    }
+    rcu_read_unlock();
+    return ret;
+}
+
 long ice_local_ioctl(unsigned int cmd, unsigned long arg)
 {
     ICE_FILE_CTX *ctx = &g_ctx;
     COPY_MEMORY  cm;
     GET_PID      gp;
+    GET_TID      gt;
     MODULE_BASE  mb;
     TOUCH_IO     touch;
     REGS_IO      ri;
@@ -168,6 +197,33 @@ long ice_local_ioctl(unsigned int cmd, unsigned long arg)
             return ret;
 
         if (copy_to_user(&((GET_PID __user *)arg)->pid,
+                         &ret, sizeof(ret)))
+            return -EFAULT;
+
+        return 0;
+
+    case OP_GET_TID:
+        memset(name_buf, 0, sizeof(name_buf));
+
+        if (copy_from_user(&gt, (void __user *)arg, sizeof(gt)))
+            return -EFAULT;
+
+        if (gt.pid <= 0)
+            return -EINVAL;
+
+        user_name = (unsigned long)gt.name;
+        if (!user_name)
+            return -EINVAL;
+
+        if (strncpy_from_user(name_buf, (void __user *)user_name,
+                              sizeof(name_buf) - 1) < 0)
+            return -EFAULT;
+
+        ret = ice_get_tid_by_name(gt.pid, name_buf);
+        if (ret < 0)
+            return ret;
+
+        if (copy_to_user(&((GET_TID __user *)arg)->tid,
                          &ret, sizeof(ret)))
             return -EFAULT;
 

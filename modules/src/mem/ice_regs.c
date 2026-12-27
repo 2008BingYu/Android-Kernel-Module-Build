@@ -194,8 +194,20 @@ static ICE_NOCFI void ice_regs_apply(struct callback_head *work)
                     req->call.x[i] = req->args[i];
                 req->call.pc = req->entry;
             } else {
-                for (i = 0; i < 8 && i < 31; i++)
-                    req->call.x[i] = req->args[i];
+                for (i = 0; i < 18 && i < 31; i++)
+                    req->call.x[i] = req->ri.x[i];
+                for (i = 18; i < 30; i++)
+                    if (req->ri.x[i])
+                        req->call.x[i] = req->ri.x[i];
+                if (req->ri.sp)
+                    req->call.sp = req->ri.sp;
+                if (req->ri.pstate)
+                    req->call.pstate = req->ri.pstate;
+                memcpy(req->call.v, req->ri.v, sizeof(req->call.v));
+                if (req->ri.fpsr)
+                    req->call.fpsr = req->ri.fpsr;
+                if (req->ri.fpcr)
+                    req->call.fpcr = req->ri.fpcr;
                 req->call.pc = req->entry;
             }
             req->call.x[30] = req->park;
@@ -325,9 +337,7 @@ static ICE_NOCFI int ice_swap_request(REGS_IO *in, uint64_t entry, uint64_t park
         return -ENODEV;
     }
 
-    req->ri.pid = in->pid;
-    req->ri.tid = in->tid;
-    req->ri.timeout_ms = in->timeout_ms;
+    req->ri = *in;
     req->swap = true;
     req->is_syscall = is_syscall ? 1 : 0;
     req->entry = entry;
@@ -717,7 +727,14 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
             break;
         }
         if (gr == 0 && ctx->regs.pc == park) {
-            ri->x[0] = ctx->regs.x[0];
+            int k;
+            for (k = 0; k < 31; k++)
+                ri->x[k] = ctx->regs.x[k];
+            memcpy(ri->v, ctx->regs.v, sizeof(ri->v));
+            ri->sp = ctx->regs.sp;
+            ri->pstate = ctx->regs.pstate;
+            ri->fpsr = ctx->regs.fpsr;
+            ri->fpcr = ctx->regs.fpcr;
             ret = 0;
             break;
         }

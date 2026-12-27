@@ -7,13 +7,14 @@
 #define ICE_OP_TABLE(X)          \
     X(OP_INIT_KEY,     0x800)    \
     X(OP_GET_PID,      0x801)    \
-    X(OP_MODULE_BASE,  0x802)    \
-    X(OP_READ_MEM,     0x803)    \
-    X(OP_WRITE_MEM,    0x804)    \
-    X(OP_TOUCH,        0x805)    \
-    X(OP_GET_REGS,     0x806)    \
-    X(OP_SET_REGS,     0x807)    \
-    X(OP_WAIT,         0x808)
+    X(OP_GET_TID,      0x802)    \
+    X(OP_MODULE_BASE,  0x803)    \
+    X(OP_READ_MEM,     0x804)    \
+    X(OP_WRITE_MEM,    0x805)    \
+    X(OP_TOUCH,        0x806)    \
+    X(OP_GET_REGS,     0x807)    \
+    X(OP_SET_REGS,     0x808)    \
+    X(OP_WAIT,         0x809)
 
 enum ice_ops {
 #define ICE_OP_ENUM(name, val) name = val,
@@ -56,6 +57,12 @@ typedef struct _GET_PID {
     char     *name;
     pid_t     pid;
 } GET_PID;
+
+typedef struct _GET_TID {
+    pid_t     pid;
+    char     *name;
+    pid_t     tid;
+} GET_TID;
 
 typedef struct _MODULE_BASE {
     pid_t     pid;
