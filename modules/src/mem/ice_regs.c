@@ -15,6 +15,7 @@
 #include <linux/pid.h>
 #include <linux/uaccess.h>
 #include <linux/task_work.h>
+#include <linux/kprobes.h>
 #include <linux/thread_info.h>
 #include <linux/version.h>
 #include <asm/ptrace.h>
@@ -626,15 +627,60 @@ static int ice_do_unmap(struct mm_struct *mm, unsigned long addr, unsigned long 
     return ret;
 }
 
-static const unsigned char ice_stub_code[12] = {
+static const unsigned char ice_stub_code[20] = {
+    0x48, 0x16, 0x80, 0xD2,
+    0x01, 0x00, 0x00, 0xD4,
     0x00, 0x00, 0x00, 0x14,
     0x01, 0x00, 0x00, 0xD4,
     0xC0, 0x03, 0x5F, 0xD6,
 };
 
 struct ice_call_ctx {
+    struct list_head node;
+    struct completion done;
     REGS_IO saved;
     REGS_IO regs;
+    pid_t pid;
+    pid_t tipid;
+    unsigned long notify_ret;
+};
+
+static LIST_HEAD(g_call_list);
+static DEFINE_SPINLOCK(g_call_lock);
+static bool g_park_kp_ok;
+
+static ICE_NOCFI int ice_park_pre(struct kprobe *p, struct pt_regs *r)
+{
+    struct ice_call_ctx *ctx;
+    struct pt_regs *u;
+    unsigned long flags;
+    int i;
+
+    u = task_pt_regs(current);
+
+    spin_lock_irqsave(&g_call_lock, flags);
+    list_for_each_entry(ctx, &g_call_list, node) {
+        if (ctx->pid != current->tgid || ctx->tipid != current->pid ||
+            u->pc != ctx->notify_ret)
+            continue;
+
+        for (i = 0; i < 31; i++)
+            ctx->regs.x[i] = u->regs[i];
+        ctx->regs.sp = u->sp;
+        ctx->regs.pc = u->pc;
+        ctx->regs.pstate = u->pstate;
+        ice_fpsimd_save(&ctx->regs, current);
+        complete(&ctx->done);
+        break;
+    }
+    spin_unlock_irqrestore(&g_call_lock, flags);
+
+    return 0;
+}
+
+static struct kprobe g_park_kp = {
+    .symbol_name = "__arm64_sys_gettid",
+    .pre_handler = ice_park_pre,
 };
 
 static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
@@ -642,11 +688,12 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     struct ice_call_ctx *ctx;
     struct mm_struct *mm;
     unsigned long page = 0;
-    unsigned long park, svc;
+    unsigned long park, svc, spin;
     unsigned int timeout;
     unsigned long deadline;
     int ret;
     bool is_syscall;
+    bool listed = false;
 
     if (!ri || ri->pid <= 0 || !ri->pc)
         return -EINVAL;
@@ -672,16 +719,35 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
         goto out_mm;
 
     park = page;
-    svc  = page + 4;
+    spin = page + 8;
+    svc  = page + 12;
 
     ret = ice_write_remote(mm, page, ice_stub_code, sizeof(ice_stub_code));
     if (ret)
         goto out_unmap;
 
+    init_completion(&ctx->done);
+    ctx->pid = ri->pid;
+    ctx->tipid = ri->tid ? ri->tid : ri->pid;
+    ctx->notify_ret = spin;
+
+    if (g_park_kp_ok) {
+        spin_lock_irq(&g_call_lock);
+        list_add(&ctx->node, &g_call_list);
+        spin_unlock_irq(&g_call_lock);
+        listed = true;
+    }
+
     ret = ice_swap_request(ri, is_syscall ? svc : ri->pc, park,
                            is_syscall, &ctx->saved, timeout);
-    if (ret)
+    if (ret) {
+        if (listed) {
+            spin_lock_irq(&g_call_lock);
+            list_del(&ctx->node);
+            spin_unlock_irq(&g_call_lock);
+        }
         goto out_unmap;
+    }
 
     ctx->saved.pid = ri->pid;
     ctx->saved.tid = ri->tid;
@@ -690,43 +756,16 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     deadline = jiffies + msecs_to_jiffies(timeout);
     ret = -ETIMEDOUT;
 
-    for (;;) {
-        struct task_struct *t;
-        long remain_ms;
-        int slice;
-        int gr;
+    if (g_park_kp_ok) {
+        long left;
 
-        t = ice_get_task(ri->pid, ri->tid);
-        if (!t) {
-            ret = -ESRCH;
-            break;
-        }
-        if (READ_ONCE(t->exit_state)) {
-            put_task_struct(t);
-            ret = -ESRCH;
-            break;
-        }
-        put_task_struct(t);
+        left = wait_for_completion_interruptible_timeout(&ctx->done,
+                                                         msecs_to_jiffies(timeout));
+        spin_lock_irq(&g_call_lock);
+        list_del(&ctx->node);
+        spin_unlock_irq(&g_call_lock);
 
-        if (time_after_eq(jiffies, deadline))
-            remain_ms = 0;
-        else
-            remain_ms = (long)jiffies_to_msecs(deadline - jiffies);
-        slice = remain_ms > 50 ? 50 : (int)remain_ms;
-        if (slice < 1)
-            slice = 1;
-
-        memset(&ctx->regs, 0, sizeof(ctx->regs));
-        ctx->regs.pid = ri->pid;
-        ctx->regs.tid = ri->tid;
-        ctx->regs.timeout_ms = slice;
-
-        gr = ice_regs_request_raw(&ctx->regs, false);
-        if (gr == -ESRCH) {
-            ret = -ESRCH;
-            break;
-        }
-        if (gr == 0 && ctx->regs.pc == park) {
+        if (left > 0) {
             int k;
             for (k = 0; k < 31; k++)
                 ri->x[k] = ctx->regs.x[k];
@@ -736,18 +775,71 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
             ri->fpsr = ctx->regs.fpsr;
             ri->fpcr = ctx->regs.fpcr;
             ret = 0;
-            break;
-        }
-
-        if (time_after_eq(jiffies, deadline)) {
+        } else if (left == 0) {
             ret = -ETIMEDOUT;
-            break;
-        }
-        if (signal_pending(current)) {
+        } else {
             ret = -ERESTARTSYS;
-            break;
         }
-        msleep_interruptible(2);
+    } else {
+        for (;;) {
+            struct task_struct *t;
+            long remain_ms;
+            int slice;
+            int gr;
+
+            t = ice_get_task(ri->pid, ri->tid);
+            if (!t) {
+                ret = -ESRCH;
+                break;
+            }
+            if (READ_ONCE(t->exit_state)) {
+                put_task_struct(t);
+                ret = -ESRCH;
+                break;
+            }
+            put_task_struct(t);
+
+            if (time_after_eq(jiffies, deadline))
+                remain_ms = 0;
+            else
+                remain_ms = (long)jiffies_to_msecs(deadline - jiffies);
+            slice = remain_ms > 50 ? 50 : (int)remain_ms;
+            if (slice < 1)
+                slice = 1;
+
+            memset(&ctx->regs, 0, sizeof(ctx->regs));
+            ctx->regs.pid = ri->pid;
+            ctx->regs.tid = ri->tid;
+            ctx->regs.timeout_ms = slice;
+
+            gr = ice_regs_request_raw(&ctx->regs, false);
+            if (gr == -ESRCH) {
+                ret = -ESRCH;
+                break;
+            }
+            if (gr == 0 && ctx->regs.pc == spin) {
+                int k;
+                for (k = 0; k < 31; k++)
+                    ri->x[k] = ctx->regs.x[k];
+                memcpy(ri->v, ctx->regs.v, sizeof(ri->v));
+                ri->sp = ctx->regs.sp;
+                ri->pstate = ctx->regs.pstate;
+                ri->fpsr = ctx->regs.fpsr;
+                ri->fpcr = ctx->regs.fpcr;
+                ret = 0;
+                break;
+            }
+
+            if (time_after_eq(jiffies, deadline)) {
+                ret = -ETIMEDOUT;
+                break;
+            }
+            if (signal_pending(current)) {
+                ret = -ERESTARTSYS;
+                break;
+            }
+            msleep_interruptible(2);
+        }
     }
 
     ctx->saved.timeout_ms = 1000;
@@ -779,19 +871,26 @@ int ice_regs_init(void)
     g_vm_get_page_prot = (ice_vm_prot_fn)ice_sym_lookup("vm_get_page_prot");
     g_vm_munmap        = (ice_munmap_fn)ice_sym_lookup("vm_munmap");
 
-    pr_info("[IceDriver] regs: task_work_add=%s fpsimd=%s/%s use_mm=%s vm_munmap=%s exec=%s\n",
+    g_park_kp_ok = (register_kprobe(&g_park_kp) == 0);
+
+    pr_info("[IceDriver] regs: task_work_add=%s fpsimd=%s/%s use_mm=%s vm_munmap=%s exec=%s park_kp=%s\n",
             g_task_work_add ? "ok" : "missing",
             g_fpsimd_preserve ? "ok" : "missing",
             g_fpsimd_update ? "ok" : "missing",
             (g_kthread_use_mm && g_kthread_unuse_mm) ? "ok" : "missing",
             g_vm_munmap ? "ok" : "missing",
-            g_vm_get_page_prot ? "ok" : "missing");
+            g_vm_get_page_prot ? "ok" : "missing",
+            g_park_kp_ok ? "ok" : "fallback-poll");
 
     return 0;
 }
 
 void ice_regs_exit(void)
 {
+    if (g_park_kp_ok) {
+        unregister_kprobe(&g_park_kp);
+        g_park_kp_ok = false;
+    }
     g_task_work_add   = NULL;
     g_fpsimd_preserve = NULL;
     g_fpsimd_update   = NULL;
