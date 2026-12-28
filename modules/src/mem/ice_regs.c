@@ -763,77 +763,73 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
 
     start = jiffies;
     ret = -ETIMEDOUT;
-    {
-        unsigned long next_probe = start + msecs_to_jiffies(200);
 
-        for (;;) {
-            if (g_park_kp_ok) {
-                long left;
+    for (;;) {
+        if (g_park_kp_ok) {
+            long left;
 
-                left = wait_for_completion_timeout(&ctx->done, msecs_to_jiffies(20));
-                if (left > 0) {
-                    int k;
-                    for (k = 0; k < 31; k++)
-                        ri->x[k] = ctx->regs.x[k];
-                    memcpy(ri->v, ctx->regs.v, sizeof(ri->v));
-                    ri->sp = ctx->regs.sp;
-                    ri->pstate = ctx->regs.pstate;
-                    ri->fpsr = ctx->regs.fpsr;
-                    ri->fpcr = ctx->regs.fpcr;
-                    ret = 0;
-                    break;
-                }
+            left = wait_for_completion_timeout(&ctx->done, msecs_to_jiffies(20));
+            if (left > 0) {
+                int k;
+                for (k = 0; k < 31; k++)
+                    ri->x[k] = ctx->regs.x[k];
+                memcpy(ri->v, ctx->regs.v, sizeof(ri->v));
+                ri->sp = ctx->regs.sp;
+                ri->pstate = ctx->regs.pstate;
+                ri->fpsr = ctx->regs.fpsr;
+                ri->fpcr = ctx->regs.fpcr;
+                ret = 0;
+                break;
             }
-
-            if (!g_park_kp_ok || time_after_eq(jiffies, next_probe)) {
-                struct task_struct *t;
-                int gr;
-
-                next_probe = jiffies + msecs_to_jiffies(500);
-
-                t = ice_get_task(ri->pid, ri->tid);
-                if (!t) {
-                    ret = -ESRCH;
-                    break;
-                }
-                if (READ_ONCE(t->exit_state)) {
-                    put_task_struct(t);
-                    ret = -ESRCH;
-                    break;
-                }
-                put_task_struct(t);
-
-                memset(&ctx->regs, 0, sizeof(ctx->regs));
-                ctx->regs.pid = ri->pid;
-                ctx->regs.tid = ri->tid;
-                ctx->regs.timeout_ms = 200;
-
-                gr = ice_regs_request_raw(&ctx->regs, false);
-                if (gr == -ESRCH) {
-                    ret = -ESRCH;
-                    break;
-                }
-                if (gr == 0 && ctx->regs.pc == spin) {
-                    int k;
-                    for (k = 0; k < 31; k++)
-                        ri->x[k] = ctx->regs.x[k];
-                    memcpy(ri->v, ctx->regs.v, sizeof(ri->v));
-                    ri->sp = ctx->regs.sp;
-                    ri->pstate = ctx->regs.pstate;
-                    ri->fpsr = ctx->regs.fpsr;
-                    ri->fpcr = ctx->regs.fpcr;
-                    ret = 0;
-                    break;
-                }
-                if (!g_park_kp_ok)
-                    msleep_interruptible(2);
-            }
-
-            if (time_after(jiffies, start + msecs_to_jiffies(timeout)))
-                pr_info_ratelimited("[IceDriver] call still running: pid=%d tid=%d pc=%llx spin=%lx kp=%d hits=%u near=%u\n",
-                                    ri->pid, ri->tid, (unsigned long long)ctx->regs.pc, spin,
-                                    g_park_kp_ok ? 1 : 0, g_kp_hits, g_kp_near);
         }
+
+        {
+            struct task_struct *t;
+            int gr;
+
+            t = ice_get_task(ri->pid, ri->tid);
+            if (!t) {
+                ret = -ESRCH;
+                break;
+            }
+            if (READ_ONCE(t->exit_state)) {
+                put_task_struct(t);
+                ret = -ESRCH;
+                break;
+            }
+            put_task_struct(t);
+
+            memset(&ctx->regs, 0, sizeof(ctx->regs));
+            ctx->regs.pid = ri->pid;
+            ctx->regs.tid = ri->tid;
+            ctx->regs.timeout_ms = 200;
+
+            gr = ice_regs_request_raw(&ctx->regs, false);
+            if (gr == -ESRCH) {
+                ret = -ESRCH;
+                break;
+            }
+            if (gr == 0 && ctx->regs.pc == spin) {
+                int k;
+                for (k = 0; k < 31; k++)
+                    ri->x[k] = ctx->regs.x[k];
+                memcpy(ri->v, ctx->regs.v, sizeof(ri->v));
+                ri->sp = ctx->regs.sp;
+                ri->pstate = ctx->regs.pstate;
+                ri->fpsr = ctx->regs.fpsr;
+                ri->fpcr = ctx->regs.fpcr;
+                ret = 0;
+                break;
+            }
+        }
+
+        if (!g_park_kp_ok)
+            msleep_interruptible(2);
+
+        if (time_after(jiffies, start + msecs_to_jiffies(timeout)))
+            pr_info_ratelimited("[IceDriver] call still running: pid=%d tid=%d pc=%llx spin=%lx kp=%d hits=%u near=%u\n",
+                                ri->pid, ri->tid, (unsigned long long)ctx->regs.pc, spin,
+                                g_park_kp_ok ? 1 : 0, g_kp_hits, g_kp_near);
     }
 
     if (listed) {
