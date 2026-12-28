@@ -696,7 +696,7 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     unsigned long page = 0;
     unsigned long park, svc, spin;
     unsigned int timeout;
-    unsigned long deadline;
+    unsigned long start;
     int ret;
     bool is_syscall;
     bool listed = false;
@@ -761,89 +761,79 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     ctx->saved.tid = ri->tid;
     ctx->saved.timeout_ms = 1000;
 
-    deadline = jiffies + msecs_to_jiffies(timeout);
+    start = jiffies;
     ret = -ETIMEDOUT;
+    {
+        unsigned long next_probe = start + msecs_to_jiffies(200);
 
-    for (;;) {
-        long remain_ms;
+        for (;;) {
+            if (g_park_kp_ok) {
+                long left;
 
-        if (time_after_eq(jiffies, deadline))
-            break;
-        remain_ms = (long)jiffies_to_msecs(deadline - jiffies);
-        if (remain_ms < 1)
-            remain_ms = 1;
-
-        if (g_park_kp_ok) {
-            long left;
-            unsigned long slice = remain_ms > 20 ? 20 : (unsigned long)remain_ms;
-
-            left = wait_for_completion_interruptible_timeout(&ctx->done,
-                                                             msecs_to_jiffies(slice));
-            if (left > 0) {
-                int k;
-                for (k = 0; k < 31; k++)
-                    ri->x[k] = ctx->regs.x[k];
-                memcpy(ri->v, ctx->regs.v, sizeof(ri->v));
-                ri->sp = ctx->regs.sp;
-                ri->pstate = ctx->regs.pstate;
-                ri->fpsr = ctx->regs.fpsr;
-                ri->fpcr = ctx->regs.fpcr;
-                ret = 0;
-                break;
+                left = wait_for_completion_timeout(&ctx->done, msecs_to_jiffies(20));
+                if (left > 0) {
+                    int k;
+                    for (k = 0; k < 31; k++)
+                        ri->x[k] = ctx->regs.x[k];
+                    memcpy(ri->v, ctx->regs.v, sizeof(ri->v));
+                    ri->sp = ctx->regs.sp;
+                    ri->pstate = ctx->regs.pstate;
+                    ri->fpsr = ctx->regs.fpsr;
+                    ri->fpcr = ctx->regs.fpcr;
+                    ret = 0;
+                    break;
+                }
             }
-            if (left < 0) {
-                ret = -ERESTARTSYS;
-                break;
-            }
-        }
 
-        {
-            struct task_struct *t;
-            int gr;
-            int pk = remain_ms > 100 ? 100 : (int)remain_ms;
+            if (!g_park_kp_ok || time_after_eq(jiffies, next_probe)) {
+                struct task_struct *t;
+                int gr;
 
-            t = ice_get_task(ri->pid, ri->tid);
-            if (!t) {
-                ret = -ESRCH;
-                break;
-            }
-            if (READ_ONCE(t->exit_state)) {
+                next_probe = jiffies + msecs_to_jiffies(500);
+
+                t = ice_get_task(ri->pid, ri->tid);
+                if (!t) {
+                    ret = -ESRCH;
+                    break;
+                }
+                if (READ_ONCE(t->exit_state)) {
+                    put_task_struct(t);
+                    ret = -ESRCH;
+                    break;
+                }
                 put_task_struct(t);
-                ret = -ESRCH;
-                break;
-            }
-            put_task_struct(t);
 
-            memset(&ctx->regs, 0, sizeof(ctx->regs));
-            ctx->regs.pid = ri->pid;
-            ctx->regs.tid = ri->tid;
-            ctx->regs.timeout_ms = pk;
+                memset(&ctx->regs, 0, sizeof(ctx->regs));
+                ctx->regs.pid = ri->pid;
+                ctx->regs.tid = ri->tid;
+                ctx->regs.timeout_ms = 200;
 
-            gr = ice_regs_request_raw(&ctx->regs, false);
-            if (gr == -ESRCH) {
-                ret = -ESRCH;
-                break;
+                gr = ice_regs_request_raw(&ctx->regs, false);
+                if (gr == -ESRCH) {
+                    ret = -ESRCH;
+                    break;
+                }
+                if (gr == 0 && ctx->regs.pc == spin) {
+                    int k;
+                    for (k = 0; k < 31; k++)
+                        ri->x[k] = ctx->regs.x[k];
+                    memcpy(ri->v, ctx->regs.v, sizeof(ri->v));
+                    ri->sp = ctx->regs.sp;
+                    ri->pstate = ctx->regs.pstate;
+                    ri->fpsr = ctx->regs.fpsr;
+                    ri->fpcr = ctx->regs.fpcr;
+                    ret = 0;
+                    break;
+                }
+                if (!g_park_kp_ok)
+                    msleep_interruptible(2);
             }
-            if (gr == 0 && ctx->regs.pc == spin) {
-                int k;
-                for (k = 0; k < 31; k++)
-                    ri->x[k] = ctx->regs.x[k];
-                memcpy(ri->v, ctx->regs.v, sizeof(ri->v));
-                ri->sp = ctx->regs.sp;
-                ri->pstate = ctx->regs.pstate;
-                ri->fpsr = ctx->regs.fpsr;
-                ri->fpcr = ctx->regs.fpcr;
-                ret = 0;
-                break;
-            }
+
+            if (time_after(jiffies, start + msecs_to_jiffies(timeout)))
+                pr_info_ratelimited("[IceDriver] call still running: pid=%d tid=%d pc=%llx spin=%lx kp=%d hits=%u near=%u\n",
+                                    ri->pid, ri->tid, (unsigned long long)ctx->regs.pc, spin,
+                                    g_park_kp_ok ? 1 : 0, g_kp_hits, g_kp_near);
         }
-
-        if (signal_pending(current)) {
-            ret = -ERESTARTSYS;
-            break;
-        }
-        if (!g_park_kp_ok)
-            msleep_interruptible(2);
     }
 
     if (listed) {
