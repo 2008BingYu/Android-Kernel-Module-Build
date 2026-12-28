@@ -638,6 +638,9 @@ static const unsigned char ice_stub_code[20] = {
 struct ice_call_ctx {
     struct list_head node;
     struct completion done;
+    struct work_struct cleanup;
+    struct mm_struct *mm;
+    unsigned long page;
     REGS_IO saved;
     REGS_IO regs;
     pid_t pid;
@@ -689,6 +692,65 @@ static struct kprobe g_park_kp = {
     .pre_handler = ice_park_pre,
 };
 
+static void ice_call_cleanup(struct work_struct *work)
+{
+    struct ice_call_ctx *ctx = container_of(work, struct ice_call_ctx, cleanup);
+    int rr = 0;
+    int tries;
+
+    for (;;) {
+        struct task_struct *t;
+        long left;
+        int gr;
+
+        left = wait_for_completion_timeout(&ctx->done, msecs_to_jiffies(20));
+        if (left > 0)
+            break;
+
+        t = ice_get_task(ctx->pid, ctx->tipid);
+        if (!t)
+            break;
+        if (READ_ONCE(t->exit_state)) {
+            put_task_struct(t);
+            break;
+        }
+        put_task_struct(t);
+
+        memset(&ctx->regs, 0, sizeof(ctx->regs));
+        ctx->regs.pid = ctx->pid;
+        ctx->regs.tid = ctx->tipid;
+        ctx->regs.timeout_ms = 200;
+
+        gr = ice_regs_request_raw(&ctx->regs, false);
+        if (gr == -ESRCH)
+            break;
+        if (gr == 0 && ctx->regs.pc == ctx->notify_ret)
+            break;
+    }
+
+    spin_lock_irq(&g_call_lock);
+    list_del(&ctx->node);
+    spin_unlock_irq(&g_call_lock);
+
+    ctx->saved.pid = ctx->pid;
+    ctx->saved.tid = ctx->tipid;
+    ctx->saved.timeout_ms = 1000;
+
+    for (tries = 0; tries < 3; tries++) {
+        rr = ice_regs_request_raw(&ctx->saved, true);
+        if (!rr)
+            break;
+    }
+    if (rr)
+        pr_info("[IceDriver] call cleanup restore fail: ret=%d pid=%d tid=%d tries=%d\n",
+                rr, ctx->pid, ctx->tipid, tries);
+
+    ice_do_unmap(ctx->mm, ctx->page, PAGE_SIZE);
+    mmput(ctx->mm);
+    kfree(ctx);
+    module_put(THIS_MODULE);
+}
+
 static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
 {
     struct ice_call_ctx *ctx;
@@ -700,6 +762,7 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     int ret;
     bool is_syscall;
     bool listed = false;
+    bool handed = false;
 
     if (!ri || ri->pid <= 0 || !ri->pc)
         return -EINVAL;
@@ -826,11 +889,23 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
         if (!g_park_kp_ok)
             msleep_interruptible(2);
 
-        if (time_after(jiffies, start + msecs_to_jiffies(timeout)))
-            pr_info_ratelimited("[IceDriver] call still running: pid=%d tid=%d pc=%llx spin=%lx kp=%d hits=%u near=%u\n",
-                                ri->pid, ri->tid, (unsigned long long)ctx->regs.pc, spin,
-                                g_park_kp_ok ? 1 : 0, g_kp_hits, g_kp_near);
+        if (time_after(jiffies, start + msecs_to_jiffies(timeout))) {
+            if (try_module_get(THIS_MODULE)) {
+                ctx->mm = mm;
+                ctx->page = page;
+                INIT_WORK(&ctx->cleanup, ice_call_cleanup);
+                queue_work(system_wq, &ctx->cleanup);
+                handed = true;
+                ret = -ETIMEDOUT;
+                pr_info("[IceDriver] call timeout: pid=%d tid=%d pc=%llx spin=%lx\n",
+                        ri->pid, ri->tid, (unsigned long long)ctx->regs.pc, spin);
+                break;
+            }
+        }
     }
+
+    if (handed)
+        return ret;
 
     if (listed) {
         spin_lock_irq(&g_call_lock);
