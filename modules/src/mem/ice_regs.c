@@ -638,9 +638,6 @@ static const unsigned char ice_stub_code[20] = {
 struct ice_call_ctx {
     struct list_head node;
     struct completion done;
-    struct work_struct cleanup;
-    struct mm_struct *mm;
-    unsigned long page;
     REGS_IO saved;
     REGS_IO regs;
     pid_t pid;
@@ -651,8 +648,6 @@ struct ice_call_ctx {
 static LIST_HEAD(g_call_list);
 static DEFINE_SPINLOCK(g_call_lock);
 static bool g_park_kp_ok;
-static unsigned int g_kp_hits;
-static unsigned int g_kp_near;
 
 static ICE_NOCFI int ice_park_pre(struct kprobe *p, struct pt_regs *r)
 {
@@ -665,12 +660,9 @@ static ICE_NOCFI int ice_park_pre(struct kprobe *p, struct pt_regs *r)
 
     spin_lock_irqsave(&g_call_lock, flags);
     list_for_each_entry(ctx, &g_call_list, node) {
-        if (ctx->pid != current->tgid || ctx->tipid != current->pid)
+        if (ctx->pid != current->tgid || ctx->tipid != current->pid ||
+            u->pc != ctx->notify_ret)
             continue;
-        if (u->pc != ctx->notify_ret) {
-            g_kp_near++;
-            continue;
-        }
 
         for (i = 0; i < 31; i++)
             ctx->regs.x[i] = u->regs[i];
@@ -678,7 +670,6 @@ static ICE_NOCFI int ice_park_pre(struct kprobe *p, struct pt_regs *r)
         ctx->regs.pc = u->pc;
         ctx->regs.pstate = u->pstate;
         ice_fpsimd_save(&ctx->regs, current);
-        g_kp_hits++;
         complete(&ctx->done);
         break;
     }
@@ -692,65 +683,6 @@ static struct kprobe g_park_kp = {
     .pre_handler = ice_park_pre,
 };
 
-static void ice_call_cleanup(struct work_struct *work)
-{
-    struct ice_call_ctx *ctx = container_of(work, struct ice_call_ctx, cleanup);
-    int rr = 0;
-    int tries;
-
-    for (;;) {
-        struct task_struct *t;
-        long left;
-        int gr;
-
-        left = wait_for_completion_timeout(&ctx->done, msecs_to_jiffies(20));
-        if (left > 0)
-            break;
-
-        t = ice_get_task(ctx->pid, ctx->tipid);
-        if (!t)
-            break;
-        if (READ_ONCE(t->exit_state)) {
-            put_task_struct(t);
-            break;
-        }
-        put_task_struct(t);
-
-        memset(&ctx->regs, 0, sizeof(ctx->regs));
-        ctx->regs.pid = ctx->pid;
-        ctx->regs.tid = ctx->tipid;
-        ctx->regs.timeout_ms = 200;
-
-        gr = ice_regs_request_raw(&ctx->regs, false);
-        if (gr == -ESRCH)
-            break;
-        if (gr == 0 && ctx->regs.pc == ctx->notify_ret)
-            break;
-    }
-
-    spin_lock_irq(&g_call_lock);
-    list_del(&ctx->node);
-    spin_unlock_irq(&g_call_lock);
-
-    ctx->saved.pid = ctx->pid;
-    ctx->saved.tid = ctx->tipid;
-    ctx->saved.timeout_ms = 1000;
-
-    for (tries = 0; tries < 3; tries++) {
-        rr = ice_regs_request_raw(&ctx->saved, true);
-        if (!rr)
-            break;
-    }
-    if (rr)
-        pr_info("[IceDriver] call cleanup restore fail: ret=%d pid=%d tid=%d tries=%d\n",
-                rr, ctx->pid, ctx->tipid, tries);
-
-    ice_do_unmap(ctx->mm, ctx->page, PAGE_SIZE);
-    mmput(ctx->mm);
-    kfree(ctx);
-    module_put(THIS_MODULE);
-}
-
 static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
 {
     struct ice_call_ctx *ctx;
@@ -758,18 +690,17 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     unsigned long page = 0;
     unsigned long park, svc, spin;
     unsigned int timeout;
-    unsigned long start;
+    unsigned long deadline;
     int ret;
     bool is_syscall;
     bool listed = false;
-    bool handed = false;
 
     if (!ri || ri->pid <= 0 || !ri->pc)
         return -EINVAL;
 
     is_syscall = (ri->flags & REGS_FLAG_SYSCALL) != 0;
 
-    timeout = ri->timeout_ms > 0 ? (unsigned int)ri->timeout_ms : 3000;
+    timeout = ri->timeout_ms > 0 ? (unsigned int)ri->timeout_ms : 500;
     if (timeout > 60000)
         timeout = 60000;
 
@@ -815,8 +746,6 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
             list_del(&ctx->node);
             spin_unlock_irq(&g_call_lock);
         }
-        pr_info("[IceDriver] call fail(swap): ret=%d pid=%d tid=%d kp=%d hits=%u near=%u\n",
-                ret, ri->pid, ri->tid, g_park_kp_ok ? 1 : 0, g_kp_hits, g_kp_near);
         goto out_unmap;
     }
 
@@ -824,30 +753,38 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     ctx->saved.tid = ri->tid;
     ctx->saved.timeout_ms = 1000;
 
-    start = jiffies;
+    deadline = jiffies + msecs_to_jiffies(timeout);
     ret = -ETIMEDOUT;
 
-    for (;;) {
-        if (g_park_kp_ok) {
-            long left;
+    if (g_park_kp_ok) {
+        long left;
 
-            left = wait_for_completion_timeout(&ctx->done, msecs_to_jiffies(20));
-            if (left > 0) {
-                int k;
-                for (k = 0; k < 31; k++)
-                    ri->x[k] = ctx->regs.x[k];
-                memcpy(ri->v, ctx->regs.v, sizeof(ri->v));
-                ri->sp = ctx->regs.sp;
-                ri->pstate = ctx->regs.pstate;
-                ri->fpsr = ctx->regs.fpsr;
-                ri->fpcr = ctx->regs.fpcr;
-                ret = 0;
-                break;
-            }
+        left = wait_for_completion_interruptible_timeout(&ctx->done,
+                                                         msecs_to_jiffies(timeout));
+        spin_lock_irq(&g_call_lock);
+        list_del(&ctx->node);
+        spin_unlock_irq(&g_call_lock);
+
+        if (left > 0) {
+            int k;
+            for (k = 0; k < 31; k++)
+                ri->x[k] = ctx->regs.x[k];
+            memcpy(ri->v, ctx->regs.v, sizeof(ri->v));
+            ri->sp = ctx->regs.sp;
+            ri->pstate = ctx->regs.pstate;
+            ri->fpsr = ctx->regs.fpsr;
+            ri->fpcr = ctx->regs.fpcr;
+            ret = 0;
+        } else if (left == 0) {
+            ret = -ETIMEDOUT;
+        } else {
+            ret = -ERESTARTSYS;
         }
-
-        {
+    } else {
+        for (;;) {
             struct task_struct *t;
+            long remain_ms;
+            int slice;
             int gr;
 
             t = ice_get_task(ri->pid, ri->tid);
@@ -862,10 +799,18 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
             }
             put_task_struct(t);
 
+            if (time_after_eq(jiffies, deadline))
+                remain_ms = 0;
+            else
+                remain_ms = (long)jiffies_to_msecs(deadline - jiffies);
+            slice = remain_ms > 50 ? 50 : (int)remain_ms;
+            if (slice < 1)
+                slice = 1;
+
             memset(&ctx->regs, 0, sizeof(ctx->regs));
             ctx->regs.pid = ri->pid;
             ctx->regs.tid = ri->tid;
-            ctx->regs.timeout_ms = 200;
+            ctx->regs.timeout_ms = slice;
 
             gr = ice_regs_request_raw(&ctx->regs, false);
             if (gr == -ESRCH) {
@@ -884,53 +829,22 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
                 ret = 0;
                 break;
             }
-        }
 
-        if (!g_park_kp_ok)
-            msleep_interruptible(2);
-
-        if (time_after(jiffies, start + msecs_to_jiffies(timeout))) {
-            if (try_module_get(THIS_MODULE)) {
-                ctx->mm = mm;
-                ctx->page = page;
-                INIT_WORK(&ctx->cleanup, ice_call_cleanup);
-                queue_work(system_wq, &ctx->cleanup);
-                handed = true;
+            if (time_after_eq(jiffies, deadline)) {
                 ret = -ETIMEDOUT;
-                pr_info("[IceDriver] call timeout: pid=%d tid=%d pc=%llx spin=%lx\n",
-                        ri->pid, ri->tid, (unsigned long long)ctx->regs.pc, spin);
                 break;
             }
+            if (signal_pending(current)) {
+                ret = -ERESTARTSYS;
+                break;
+            }
+            msleep_interruptible(2);
         }
     }
-
-    if (handed)
-        return ret;
-
-    if (listed) {
-        spin_lock_irq(&g_call_lock);
-        list_del(&ctx->node);
-        spin_unlock_irq(&g_call_lock);
-    }
-
-    if (ret)
-        pr_info("[IceDriver] call fail(wait): ret=%d pid=%d tid=%d pc=%llx spin=%lx kp=%d hits=%u near=%u\n",
-                ret, ri->pid, ri->tid, (unsigned long long)ctx->regs.pc, spin,
-                g_park_kp_ok ? 1 : 0, g_kp_hits, g_kp_near);
 
     ctx->saved.timeout_ms = 1000;
     {
-        int rr = 0;
-        int tries;
-
-        for (tries = 0; tries < 3; tries++) {
-            rr = ice_regs_request_raw(&ctx->saved, true);
-            if (!rr)
-                break;
-        }
-        if (rr)
-            pr_info("[IceDriver] call fail(restore): ret=%d pid=%d tid=%d tries=%d\n",
-                    rr, ri->pid, ri->tid, tries);
+        int rr = ice_regs_request_raw(&ctx->saved, true);
         if (ret == 0 && rr)
             ret = rr;
     }
