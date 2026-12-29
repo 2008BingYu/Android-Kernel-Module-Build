@@ -627,19 +627,6 @@ static int ice_do_unmap(struct mm_struct *mm, unsigned long addr, unsigned long 
     return ret;
 }
 
-/*
- * 桩页布局（48 字节）：
- *   0x00 mov x8, #178          ; gettid
- *   0x04 svc #0                ; 进内核触发 kprobe/kretprobe
- *   0x08 b   .                 ; 仅轮询兜底路径会走到
- *   0x0c svc #0                ; 老路径用，保留
- *   0x10 ret                   ; 老路径用，保留
- *   0x14 ldr x0,  [pc, #12]    ; gadget：从 page+0x20 取回原返回值
- *   0x18 ldr x16, [pc, #16]    ; 从 page+0x28 取回原 pc
- *   0x1c br  x16               ; 跳回原代码
- *   0x20 .quad 原 x0
- *   0x28 .quad 原 pc
- */
 static const unsigned char ice_stub_code[48] = {
     0x48, 0x16, 0x80, 0xD2,
     0x01, 0x00, 0x00, 0xD4,
@@ -673,9 +660,8 @@ struct ice_call_ctx {
 static LIST_HEAD(g_call_list);
 static DEFINE_SPINLOCK(g_call_lock);
 static bool g_park_kp_ok;
-static int g_park_mode;        /* 0=无, 1=kretprobe, 2=kprobe+gadget */
+static int g_park_mode;
 
-/* kretprobe 入口：直接恢复全部寄存器并回原代码，返回值由 ret handler 换回 */
 static ICE_NOCFI int ice_park_entry(struct kretprobe_instance *ri,
                                     struct pt_regs *regs)
 {
@@ -726,7 +712,6 @@ static struct kretprobe g_park_krp = {
     .maxactive       = 512,
 };
 
-/* 无 kretprobe 时的兜底：普通 kprobe + 桩页 gadget */
 static ICE_NOCFI int ice_park_pre(struct kprobe *p, struct pt_regs *r)
 {
     struct ice_call_ctx *ctx;
