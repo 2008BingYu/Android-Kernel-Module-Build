@@ -313,11 +313,7 @@ static ICE_NOCFI int ice_regs_request_raw(REGS_IO *ri, bool write)
     refcount_set(&req->refs, 2);
     init_task_work(&req->work, ice_regs_apply);
 
-    if (restore)
-        refcount_inc(&restore->refs);
     if (g_task_work_add(t, &req->work, ICE_TWA_FLAG)) {
-        if (restore)
-            ice_restore_put(restore);
         kfree(req);
         module_put(THIS_MODULE);
         put_task_struct(t);
