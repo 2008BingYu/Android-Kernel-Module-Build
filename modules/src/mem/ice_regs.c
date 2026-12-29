@@ -627,13 +627,35 @@ static int ice_do_unmap(struct mm_struct *mm, unsigned long addr, unsigned long 
     return ret;
 }
 
-static const unsigned char ice_stub_code[20] = {
+/*
+ * 桩页布局（48 字节）：
+ *   0x00 mov x8, #178          ; gettid
+ *   0x04 svc #0                ; 进内核触发 kprobe/kretprobe
+ *   0x08 b   .                 ; 仅轮询兜底路径会走到
+ *   0x0c svc #0                ; 老路径用，保留
+ *   0x10 ret                   ; 老路径用，保留
+ *   0x14 ldr x0,  [pc, #12]    ; gadget：从 page+0x20 取回原返回值
+ *   0x18 ldr x16, [pc, #16]    ; 从 page+0x28 取回原 pc
+ *   0x1c br  x16               ; 跳回原代码
+ *   0x20 .quad 原 x0
+ *   0x28 .quad 原 pc
+ */
+static const unsigned char ice_stub_code[48] = {
     0x48, 0x16, 0x80, 0xD2,
     0x01, 0x00, 0x00, 0xD4,
     0x00, 0x00, 0x00, 0x14,
     0x01, 0x00, 0x00, 0xD4,
     0xC0, 0x03, 0x5F, 0xD6,
+    0x60, 0x00, 0x00, 0x58,
+    0x90, 0x00, 0x00, 0x58,
+    0x00, 0x02, 0x1F, 0xD6,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
+
+#define ICE_STUB_GADGET   20UL
+#define ICE_STUB_X0_OFF   32UL
+#define ICE_STUB_PC_OFF   40UL
 
 struct ice_call_ctx {
     struct list_head node;
@@ -643,12 +665,68 @@ struct ice_call_ctx {
     pid_t pid;
     pid_t tipid;
     unsigned long notify_ret;
+    struct mm_struct *mm;
+    unsigned long page;
+    bool restored;
 };
 
 static LIST_HEAD(g_call_list);
 static DEFINE_SPINLOCK(g_call_lock);
 static bool g_park_kp_ok;
+static int g_park_mode;        /* 0=无, 1=kretprobe, 2=kprobe+gadget */
 
+/* kretprobe 入口：直接恢复全部寄存器并回原代码，返回值由 ret handler 换回 */
+static ICE_NOCFI int ice_park_entry(struct kretprobe_instance *ri,
+                                    struct pt_regs *regs)
+{
+    struct ice_call_ctx *ctx;
+    struct pt_regs *u;
+    unsigned long flags;
+    int i, found = 0;
+
+    u = task_pt_regs(current);
+
+    spin_lock_irqsave(&g_call_lock, flags);
+    list_for_each_entry(ctx, &g_call_list, node) {
+        if (ctx->pid != current->tgid || ctx->tipid != current->pid ||
+            u->pc != ctx->notify_ret)
+            continue;
+
+        for (i = 0; i < 31; i++)
+            ctx->regs.x[i] = u->regs[i];
+        ctx->regs.sp = u->sp;
+        ctx->regs.pc = u->pc;
+        ctx->regs.pstate = u->pstate;
+        ice_fpsimd_save(&ctx->regs, current);
+
+        *(u64 *)ri->data = ctx->saved.x[0];
+        ice_regs_load(&ctx->saved, u, current);
+        ctx->restored = true;
+        complete(&ctx->done);
+        found = 1;
+        break;
+    }
+    spin_unlock_irqrestore(&g_call_lock, flags);
+
+    return found ? 0 : 1;
+}
+
+static ICE_NOCFI int ice_park_ret(struct kretprobe_instance *ri,
+                                  struct pt_regs *regs)
+{
+    regs->regs[0] = *(u64 *)ri->data;
+    return 0;
+}
+
+static struct kretprobe g_park_krp = {
+    .kp.symbol_name = "__arm64_sys_gettid",
+    .entry_handler   = ice_park_entry,
+    .handler         = ice_park_ret,
+    .data_size       = sizeof(u64),
+    .maxactive       = 512,
+};
+
+/* 无 kretprobe 时的兜底：普通 kprobe + 桩页 gadget */
 static ICE_NOCFI int ice_park_pre(struct kprobe *p, struct pt_regs *r)
 {
     struct ice_call_ctx *ctx;
@@ -670,6 +748,19 @@ static ICE_NOCFI int ice_park_pre(struct kprobe *p, struct pt_regs *r)
         ctx->regs.pc = u->pc;
         ctx->regs.pstate = u->pstate;
         ice_fpsimd_save(&ctx->regs, current);
+
+        if (ctx->mm && ctx->page) {
+            REGS_IO tmp = ctx->saved;
+            u64 data[2];
+
+            data[0] = ctx->saved.x[0];
+            data[1] = ctx->saved.pc;
+            ice_write_remote(ctx->mm, ctx->page + ICE_STUB_X0_OFF,
+                             data, sizeof(data));
+            tmp.pc = ctx->page + ICE_STUB_GADGET;
+            ice_regs_load(&tmp, u, current);
+            ctx->restored = true;
+        }
         complete(&ctx->done);
         break;
     }
@@ -694,6 +785,7 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     int ret;
     bool is_syscall;
     bool listed = false;
+    bool restored = false;
 
     if (!ri || ri->pid <= 0 || !ri->pc)
         return -EINVAL;
@@ -730,6 +822,8 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     ctx->pid = ri->pid;
     ctx->tipid = ri->tid ? ri->tid : ri->pid;
     ctx->notify_ret = spin;
+    ctx->mm = mm;
+    ctx->page = page;
 
     if (g_park_kp_ok) {
         spin_lock_irq(&g_call_lock);
@@ -763,6 +857,7 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
                                                          msecs_to_jiffies(timeout));
         spin_lock_irq(&g_call_lock);
         list_del(&ctx->node);
+        restored = ctx->restored;
         spin_unlock_irq(&g_call_lock);
 
         if (left > 0) {
@@ -842,11 +937,13 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
         }
     }
 
-    ctx->saved.timeout_ms = 1000;
-    {
-        int rr = ice_regs_request_raw(&ctx->saved, true);
-        if (ret == 0 && rr)
-            ret = rr;
+    if (!restored) {
+        ctx->saved.timeout_ms = 1000;
+        {
+            int rr = ice_regs_request_raw(&ctx->saved, true);
+            if (ret == 0 && rr)
+                ret = rr;
+        }
     }
 
 out_unmap:
@@ -871,26 +968,37 @@ int ice_regs_init(void)
     g_vm_get_page_prot = (ice_vm_prot_fn)ice_sym_lookup("vm_get_page_prot");
     g_vm_munmap        = (ice_munmap_fn)ice_sym_lookup("vm_munmap");
 
-    g_park_kp_ok = (register_kprobe(&g_park_kp) == 0);
+    g_park_mode = 0;
+    g_park_kp_ok = false;
+    if (register_kretprobe(&g_park_krp) == 0) {
+        g_park_mode = 1;
+        g_park_kp_ok = true;
+    } else if (register_kprobe(&g_park_kp) == 0) {
+        g_park_mode = 2;
+        g_park_kp_ok = true;
+    }
 
-    pr_info("[IceDriver] regs: task_work_add=%s fpsimd=%s/%s use_mm=%s vm_munmap=%s exec=%s park_kp=%s\n",
+    pr_info("[IceDriver] regs: task_work_add=%s fpsimd=%s/%s use_mm=%s vm_munmap=%s exec=%s park=%s\n",
             g_task_work_add ? "ok" : "missing",
             g_fpsimd_preserve ? "ok" : "missing",
             g_fpsimd_update ? "ok" : "missing",
             (g_kthread_use_mm && g_kthread_unuse_mm) ? "ok" : "missing",
             g_vm_munmap ? "ok" : "missing",
             g_vm_get_page_prot ? "ok" : "missing",
-            g_park_kp_ok ? "ok" : "fallback-poll");
+            g_park_mode == 1 ? "kretprobe" :
+            g_park_mode == 2 ? "kprobe-gadget" : "fallback-poll");
 
     return 0;
 }
 
 void ice_regs_exit(void)
 {
-    if (g_park_kp_ok) {
+    if (g_park_mode == 1)
+        unregister_kretprobe(&g_park_krp);
+    else if (g_park_mode == 2)
         unregister_kprobe(&g_park_kp);
-        g_park_kp_ok = false;
-    }
+    g_park_mode = 0;
+    g_park_kp_ok = false;
     g_task_work_add   = NULL;
     g_fpsimd_preserve = NULL;
     g_fpsimd_update   = NULL;
