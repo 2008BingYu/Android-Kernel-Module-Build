@@ -630,7 +630,7 @@ static int ice_do_unmap(struct mm_struct *mm, unsigned long addr, unsigned long 
 static const unsigned char ice_stub_code[20] = {
     0x48, 0x16, 0x80, 0xD2,
     0x01, 0x00, 0x00, 0xD4,
-    0x00, 0x00, 0x00, 0x14,
+    0x01, 0x00, 0x00, 0xD4,
     0x01, 0x00, 0x00, 0xD4,
     0xC0, 0x03, 0x5F, 0xD6,
 };
@@ -643,6 +643,7 @@ struct ice_call_ctx {
     pid_t pid;
     pid_t tipid;
     unsigned long notify_ret;
+    bool matched;
 };
 
 static LIST_HEAD(g_call_list);
@@ -661,7 +662,7 @@ static ICE_NOCFI int ice_park_pre(struct kprobe *p, struct pt_regs *r)
     spin_lock_irqsave(&g_call_lock, flags);
     list_for_each_entry(ctx, &g_call_list, node) {
         if (ctx->pid != current->tgid || ctx->tipid != current->pid ||
-            u->pc != ctx->notify_ret)
+            u->pc != ctx->notify_ret || ctx->matched)
             continue;
 
         for (i = 0; i < 31; i++)
@@ -670,6 +671,7 @@ static ICE_NOCFI int ice_park_pre(struct kprobe *p, struct pt_regs *r)
         ctx->regs.pc = u->pc;
         ctx->regs.pstate = u->pstate;
         ice_fpsimd_save(&ctx->regs, current);
+        ctx->matched = true;
         complete(&ctx->done);
         break;
     }
@@ -817,7 +819,8 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
                 ret = -ESRCH;
                 break;
             }
-            if (gr == 0 && ctx->regs.pc == spin) {
+            if (gr == 0 && ctx->regs.pc >= page &&
+                ctx->regs.pc < page + sizeof(ice_stub_code)) {
                 int k;
                 for (k = 0; k < 31; k++)
                     ri->x[k] = ctx->regs.x[k];
