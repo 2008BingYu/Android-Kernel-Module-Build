@@ -32,8 +32,10 @@ typedef int (*ice_twa_fn)(struct task_struct *, struct callback_head *,
                           enum task_work_notify_mode);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
 #define ICE_TWA_FLAG TWA_SIGNAL
+#define ICE_TWA_SELF TWA_RESUME
 #else
 #define ICE_TWA_FLAG TWA_RESUME
+#define ICE_TWA_SELF ICE_TWA_FLAG
 #endif
 #else
 typedef bool (*ice_twa_fn)(struct task_struct *, struct callback_head *, bool);
@@ -145,6 +147,31 @@ static void ice_regs_load(const REGS_IO *ri, struct pt_regs *r, struct task_stru
     ice_fpsimd_load(ri, t);
 }
 
+struct ice_restore_work {
+    struct callback_head work;
+    REGS_IO saved;
+    refcount_t refs;
+};
+
+static void ice_restore_put(struct ice_restore_work *rw)
+{
+    if (refcount_dec_and_test(&rw->refs)) {
+        module_put(THIS_MODULE);
+        kfree(rw);
+    }
+}
+
+static void ice_restore_cb(struct callback_head *work)
+{
+    struct ice_restore_work *rw = container_of(work, struct ice_restore_work,
+                                               work);
+    struct pt_regs *u = task_pt_regs(current);
+
+    if (u)
+        ice_regs_load(&rw->saved, u, current);
+    ice_restore_put(rw);
+}
+
 struct ice_regs_req {
     struct callback_head work;
     struct completion done;
@@ -161,6 +188,7 @@ struct ice_regs_req {
     uint64_t args[8];
     REGS_IO saved;
     REGS_IO call;
+    struct ice_restore_work *restore;
 };
 
 static void ice_regs_req_put(struct ice_regs_req *req)
@@ -188,6 +216,8 @@ static ICE_NOCFI void ice_regs_apply(struct callback_head *work)
             int i;
 
             ice_regs_save(&req->saved, r, current);
+            if (req->restore)
+                req->restore->saved = req->saved;
             req->call = req->saved;
             if (req->is_syscall) {
                 req->call.x[8] = req->nr;
@@ -223,6 +253,11 @@ static ICE_NOCFI void ice_regs_apply(struct callback_head *work)
             req->status = 0;
             complete(&req->done);
         }
+    }
+
+    if (req->restore) {
+        ice_restore_put(req->restore);
+        req->restore = NULL;
     }
 
     ice_regs_req_put(req);
@@ -278,7 +313,11 @@ static ICE_NOCFI int ice_regs_request_raw(REGS_IO *ri, bool write)
     refcount_set(&req->refs, 2);
     init_task_work(&req->work, ice_regs_apply);
 
+    if (restore)
+        refcount_inc(&restore->refs);
     if (g_task_work_add(t, &req->work, ICE_TWA_FLAG)) {
+        if (restore)
+            ice_restore_put(restore);
         kfree(req);
         module_put(THIS_MODULE);
         put_task_struct(t);
@@ -308,7 +347,8 @@ static ICE_NOCFI int ice_regs_request_raw(REGS_IO *ri, bool write)
 
 static ICE_NOCFI int ice_swap_request(REGS_IO *in, uint64_t entry, uint64_t park,
                             bool is_syscall, REGS_IO *saved_out,
-                            unsigned int timeout_ms)
+                            unsigned int timeout_ms,
+                            struct ice_restore_work *restore)
 {
     struct task_struct *t;
     struct ice_regs_req *req;
@@ -340,6 +380,7 @@ static ICE_NOCFI int ice_swap_request(REGS_IO *in, uint64_t entry, uint64_t park
 
     req->ri = *in;
     req->swap = true;
+    req->restore = restore;
     req->is_syscall = is_syscall ? 1 : 0;
     req->entry = entry;
     req->park = park;
@@ -351,7 +392,11 @@ static ICE_NOCFI int ice_swap_request(REGS_IO *in, uint64_t entry, uint64_t park
     refcount_set(&req->refs, 2);
     init_task_work(&req->work, ice_regs_apply);
 
+    if (restore)
+        refcount_inc(&restore->refs);
     if (g_task_work_add(t, &req->work, ICE_TWA_FLAG)) {
+        if (restore)
+            ice_restore_put(restore);
         kfree(req);
         module_put(THIS_MODULE);
         put_task_struct(t);
@@ -627,22 +672,13 @@ static int ice_do_unmap(struct mm_struct *mm, unsigned long addr, unsigned long 
     return ret;
 }
 
-static const unsigned char ice_stub_code[48] = {
+static const unsigned char ice_stub_code[20] = {
     0x48, 0x16, 0x80, 0xD2,
     0x01, 0x00, 0x00, 0xD4,
     0x00, 0x00, 0x00, 0x14,
     0x01, 0x00, 0x00, 0xD4,
     0xC0, 0x03, 0x5F, 0xD6,
-    0x60, 0x00, 0x00, 0x58,
-    0x90, 0x00, 0x00, 0x58,
-    0x00, 0x02, 0x1F, 0xD6,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
-
-#define ICE_STUB_GADGET   20UL
-#define ICE_STUB_X0_OFF   32UL
-#define ICE_STUB_PC_OFF   40UL
 
 struct ice_call_ctx {
     struct list_head node;
@@ -652,81 +688,14 @@ struct ice_call_ctx {
     pid_t pid;
     pid_t tipid;
     unsigned long notify_ret;
-    struct mm_struct *mm;
-    unsigned long page;
+    struct ice_restore_work *rw;
+    bool queued;
     bool restored;
 };
 
 static LIST_HEAD(g_call_list);
 static DEFINE_SPINLOCK(g_call_lock);
 static bool g_park_kp_ok;
-static int g_park_mode;
-
-static ICE_NOCFI int ice_park_entry(struct kretprobe_instance *ri,
-                                    struct pt_regs *regs)
-{
-    struct ice_call_ctx *ctx;
-    struct pt_regs *u;
-    unsigned long flags;
-    int found = 0;
-
-    u = task_pt_regs(current);
-
-    spin_lock_irqsave(&g_call_lock, flags);
-    list_for_each_entry(ctx, &g_call_list, node) {
-        if (ctx->pid != current->tgid || ctx->tipid != current->pid ||
-            u->pc != ctx->notify_ret)
-            continue;
-        *(u64 *)ri->data = ctx->saved.x[0];
-        found = 1;
-        break;
-    }
-    spin_unlock_irqrestore(&g_call_lock, flags);
-
-    return found ? 0 : 1;
-}
-
-static ICE_NOCFI int ice_park_ret(struct kretprobe_instance *ri,
-                                  struct pt_regs *regs)
-{
-    struct ice_call_ctx *ctx;
-    struct pt_regs *u;
-    unsigned long flags;
-    int i;
-
-    u = task_pt_regs(current);
-
-    spin_lock_irqsave(&g_call_lock, flags);
-    list_for_each_entry(ctx, &g_call_list, node) {
-        if (ctx->pid != current->tgid || ctx->tipid != current->pid ||
-            u->pc != ctx->notify_ret)
-            continue;
-
-        for (i = 0; i < 31; i++)
-            ctx->regs.x[i] = u->regs[i];
-        ctx->regs.sp = u->sp;
-        ctx->regs.pc = u->pc;
-        ctx->regs.pstate = u->pstate;
-        ice_fpsimd_save(&ctx->regs, current);
-
-        ice_regs_load(&ctx->saved, u, current);
-        regs->regs[0] = ctx->saved.x[0];
-        ctx->restored = true;
-        complete(&ctx->done);
-        break;
-    }
-    spin_unlock_irqrestore(&g_call_lock, flags);
-
-    return 0;
-}
-
-static struct kretprobe g_park_krp = {
-    .kp.symbol_name = "__arm64_sys_gettid",
-    .entry_handler   = ice_park_entry,
-    .handler         = ice_park_ret,
-    .data_size       = sizeof(u64),
-    .maxactive       = 1024,
-};
 
 static ICE_NOCFI int ice_park_pre(struct kprobe *p, struct pt_regs *r)
 {
@@ -749,18 +718,18 @@ static ICE_NOCFI int ice_park_pre(struct kprobe *p, struct pt_regs *r)
         ctx->regs.pc = u->pc;
         ctx->regs.pstate = u->pstate;
         ice_fpsimd_save(&ctx->regs, current);
+        if (ctx->rw && !ctx->queued) {
+            struct ice_restore_work *rw = ctx->rw;
 
-        if (ctx->mm && ctx->page) {
-            REGS_IO tmp = ctx->saved;
-            u64 data[2];
-
-            data[0] = ctx->saved.x[0];
-            data[1] = ctx->saved.pc;
-            ice_write_remote(ctx->mm, ctx->page + ICE_STUB_X0_OFF,
-                             data, sizeof(data));
-            tmp.pc = ctx->page + ICE_STUB_GADGET;
-            ice_regs_load(&tmp, u, current);
-            ctx->restored = true;
+            if (refcount_inc_not_zero(&rw->refs)) {
+                init_task_work(&rw->work, ice_restore_cb);
+                if (g_task_work_add(current, &rw->work, ICE_TWA_SELF) == 0) {
+                    ctx->queued = true;
+                    ctx->restored = true;
+                } else {
+                    ice_restore_put(rw);
+                }
+            }
         }
         complete(&ctx->done);
         break;
@@ -787,6 +756,7 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     bool is_syscall;
     bool listed = false;
     bool restored = false;
+    struct ice_restore_work *rw;
 
     if (!ri || ri->pid <= 0 || !ri->pc)
         return -EINVAL;
@@ -801,8 +771,22 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     if (!ctx)
         return -ENOMEM;
 
+    rw = kzalloc(sizeof(*rw), GFP_KERNEL);
+    if (!rw) {
+        kfree(ctx);
+        return -ENOMEM;
+    }
+    if (!try_module_get(THIS_MODULE)) {
+        kfree(rw);
+        kfree(ctx);
+        return -ENODEV;
+    }
+    refcount_set(&rw->refs, 1);
+    ctx->rw = rw;
+
     mm = ice_get_mm(ri->pid);
     if (!mm) {
+        ice_restore_put(rw);
         kfree(ctx);
         return -ESRCH;
     }
@@ -823,8 +807,6 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     ctx->pid = ri->pid;
     ctx->tipid = ri->tid ? ri->tid : ri->pid;
     ctx->notify_ret = spin;
-    ctx->mm = mm;
-    ctx->page = page;
 
     if (g_park_kp_ok) {
         spin_lock_irq(&g_call_lock);
@@ -834,7 +816,7 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     }
 
     ret = ice_swap_request(ri, is_syscall ? svc : ri->pc, park,
-                           is_syscall, &ctx->saved, timeout);
+                           is_syscall, &ctx->saved, timeout, rw);
     if (ret) {
         if (listed) {
             spin_lock_irq(&g_call_lock);
@@ -955,6 +937,7 @@ out_unmap:
     }
 out_mm:
     mmput(mm);
+    ice_restore_put(rw);
     kfree(ctx);
     return ret;
 }
@@ -969,37 +952,26 @@ int ice_regs_init(void)
     g_vm_get_page_prot = (ice_vm_prot_fn)ice_sym_lookup("vm_get_page_prot");
     g_vm_munmap        = (ice_munmap_fn)ice_sym_lookup("vm_munmap");
 
-    g_park_mode = 0;
-    g_park_kp_ok = false;
-    if (register_kretprobe(&g_park_krp) == 0) {
-        g_park_mode = 1;
-        g_park_kp_ok = true;
-    } else if (register_kprobe(&g_park_kp) == 0) {
-        g_park_mode = 2;
-        g_park_kp_ok = true;
-    }
+    g_park_kp_ok = (register_kprobe(&g_park_kp) == 0);
 
-    pr_info("[IceDriver] regs: task_work_add=%s fpsimd=%s/%s use_mm=%s vm_munmap=%s exec=%s park=%s\n",
+    pr_info("[IceDriver] regs: task_work_add=%s fpsimd=%s/%s use_mm=%s vm_munmap=%s exec=%s park_kp=%s\n",
             g_task_work_add ? "ok" : "missing",
             g_fpsimd_preserve ? "ok" : "missing",
             g_fpsimd_update ? "ok" : "missing",
             (g_kthread_use_mm && g_kthread_unuse_mm) ? "ok" : "missing",
             g_vm_munmap ? "ok" : "missing",
             g_vm_get_page_prot ? "ok" : "missing",
-            g_park_mode == 1 ? "kretprobe" :
-            g_park_mode == 2 ? "kprobe-gadget" : "fallback-poll");
+            g_park_kp_ok ? "ok" : "fallback-poll");
 
     return 0;
 }
 
 void ice_regs_exit(void)
 {
-    if (g_park_mode == 1)
-        unregister_kretprobe(&g_park_krp);
-    else if (g_park_mode == 2)
+    if (g_park_kp_ok) {
         unregister_kprobe(&g_park_kp);
-    g_park_mode = 0;
-    g_park_kp_ok = false;
+        g_park_kp_ok = false;
+    }
     g_task_work_add   = NULL;
     g_fpsimd_preserve = NULL;
     g_fpsimd_update   = NULL;
