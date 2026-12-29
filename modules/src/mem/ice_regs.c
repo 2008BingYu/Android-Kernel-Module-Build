@@ -627,22 +627,13 @@ static int ice_do_unmap(struct mm_struct *mm, unsigned long addr, unsigned long 
     return ret;
 }
 
-static const unsigned char ice_stub_code[48] = {
+static const unsigned char ice_stub_code[20] = {
     0x48, 0x16, 0x80, 0xD2,
     0x01, 0x00, 0x00, 0xD4,
     0x00, 0x00, 0x00, 0x14,
     0x01, 0x00, 0x00, 0xD4,
     0xC0, 0x03, 0x5F, 0xD6,
-    0x60, 0x00, 0x00, 0x58,
-    0x90, 0x00, 0x00, 0x58,
-    0x00, 0x02, 0x1F, 0xD6,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
-
-#define ICE_STUB_GADGET   20UL
-#define ICE_STUB_X0_OFF   32UL
-#define ICE_STUB_PC_OFF   40UL
 
 struct ice_call_ctx {
     struct list_head node;
@@ -652,8 +643,6 @@ struct ice_call_ctx {
     pid_t pid;
     pid_t tipid;
     unsigned long notify_ret;
-    struct mm_struct *mm;
-    unsigned long page;
     bool restored;
 };
 
@@ -668,7 +657,7 @@ static ICE_NOCFI int ice_park_entry(struct kretprobe_instance *ri,
     struct ice_call_ctx *ctx;
     struct pt_regs *u;
     unsigned long flags;
-    int i, found = 0;
+    int found = 0;
 
     u = task_pt_regs(current);
 
@@ -677,18 +666,7 @@ static ICE_NOCFI int ice_park_entry(struct kretprobe_instance *ri,
         if (ctx->pid != current->tgid || ctx->tipid != current->pid ||
             u->pc != ctx->notify_ret)
             continue;
-
-        for (i = 0; i < 31; i++)
-            ctx->regs.x[i] = u->regs[i];
-        ctx->regs.sp = u->sp;
-        ctx->regs.pc = u->pc;
-        ctx->regs.pstate = u->pstate;
-        ice_fpsimd_save(&ctx->regs, current);
-
-        *(u64 *)ri->data = ctx->saved.x[0];
-        ice_regs_load(&ctx->saved, u, current);
-        ctx->restored = true;
-        complete(&ctx->done);
+        *(u64 *)ri->data = u->regs[0];
         found = 1;
         break;
     }
@@ -700,16 +678,44 @@ static ICE_NOCFI int ice_park_entry(struct kretprobe_instance *ri,
 static ICE_NOCFI int ice_park_ret(struct kretprobe_instance *ri,
                                   struct pt_regs *regs)
 {
-    regs->regs[0] = *(u64 *)ri->data;
+    struct ice_call_ctx *ctx;
+    struct pt_regs *u;
+    unsigned long flags;
+    int i;
+
+    u = task_pt_regs(current);
+
+    spin_lock_irqsave(&g_call_lock, flags);
+    list_for_each_entry(ctx, &g_call_list, node) {
+        if (ctx->pid != current->tgid || ctx->tipid != current->pid ||
+            u->pc != ctx->notify_ret)
+            continue;
+
+        for (i = 0; i < 31; i++)
+            ctx->regs.x[i] = u->regs[i];
+        ctx->regs.x[0] = *(u64 *)ri->data;
+        ctx->regs.sp = u->sp;
+        ctx->regs.pc = u->pc;
+        ctx->regs.pstate = u->pstate;
+        ice_fpsimd_save(&ctx->regs, current);
+
+        ice_regs_load(&ctx->saved, u, current);
+        u->regs[0] = ctx->regs.x[0];
+        ctx->restored = true;
+        complete(&ctx->done);
+        break;
+    }
+    spin_unlock_irqrestore(&g_call_lock, flags);
+
     return 0;
 }
 
 static struct kretprobe g_park_krp = {
-    .kp.symbol_name = "__arm64_sys_gettid",
+    .kp.symbol_name = "do_el0_svc",
     .entry_handler   = ice_park_entry,
     .handler         = ice_park_ret,
     .data_size       = sizeof(u64),
-    .maxactive       = 512,
+    .maxactive       = 1024,
 };
 
 static ICE_NOCFI int ice_park_pre(struct kprobe *p, struct pt_regs *r)
@@ -733,19 +739,6 @@ static ICE_NOCFI int ice_park_pre(struct kprobe *p, struct pt_regs *r)
         ctx->regs.pc = u->pc;
         ctx->regs.pstate = u->pstate;
         ice_fpsimd_save(&ctx->regs, current);
-
-        if (ctx->mm && ctx->page) {
-            REGS_IO tmp = ctx->saved;
-            u64 data[2];
-
-            data[0] = ctx->saved.x[0];
-            data[1] = ctx->saved.pc;
-            ice_write_remote(ctx->mm, ctx->page + ICE_STUB_X0_OFF,
-                             data, sizeof(data));
-            tmp.pc = ctx->page + ICE_STUB_GADGET;
-            ice_regs_load(&tmp, u, current);
-            ctx->restored = true;
-        }
         complete(&ctx->done);
         break;
     }
@@ -807,8 +800,6 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     ctx->pid = ri->pid;
     ctx->tipid = ri->tid ? ri->tid : ri->pid;
     ctx->notify_ret = spin;
-    ctx->mm = mm;
-    ctx->page = page;
 
     if (g_park_kp_ok) {
         spin_lock_irq(&g_call_lock);
@@ -971,7 +962,7 @@ int ice_regs_init(void)
             g_vm_munmap ? "ok" : "missing",
             g_vm_get_page_prot ? "ok" : "missing",
             g_park_mode == 1 ? "kretprobe" :
-            g_park_mode == 2 ? "kprobe-gadget" : "fallback-poll");
+            g_park_mode == 2 ? "kprobe" : "fallback-poll");
 
     return 0;
 }
