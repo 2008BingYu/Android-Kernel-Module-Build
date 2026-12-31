@@ -1,0 +1,86 @@
+name: Build Driver (Non-GKI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: '内核源码仓库 URL'
+        required: true
+      ref:
+        description: '内核分支 / Tag / Commit'
+        required: true
+      defconfig:
+        description: 'defconfig 名（留空自动探测）'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+                      /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost
+          sudo docker image prune -af || true
+          sudo apt-get clean || true
+          df -h
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --reinstall \
+            build-essential gcc-aarch64-linux-gnu \
+            bc bison flex libssl-dev libelf-dev \
+            rsync zip git curl python3 perl cpio kmod
+
+      - name: Build driver (Non-GKI)
+        env:
+          INPUT_REPO: ${{ github.event.inputs.repo }}
+          INPUT_REF: ${{ github.event.inputs.ref }}
+          INPUT_DEFCONFIG: ${{ github.event.inputs.defconfig }}
+        run: |
+          set -euo pipefail
+          ARGS=(--repo "$INPUT_REPO" --ref "$INPUT_REF")
+          if [ -n "$INPUT_DEFCONFIG" ]; then
+            ARGS+=(--defconfig "$INPUT_DEFCONFIG")
+          fi
+          chmod +x scripts/*.sh
+          bash -x scripts/build_nongki.sh "${ARGS[@]}" 2>&1 | tee build.log
+
+      - name: Verify artifacts
+        run: |
+          find out -type f | sort || true
+          if ! compgen -G 'out/*/*.ko' >/dev/null; then
+            echo "::error::没有生成 .ko"
+            exit 1
+          fi
+
+      - name: Package
+        run: |
+          set -e
+          mkdir -p pkg
+          for f in out/*/*.ko; do
+            [ -f "$f" ] || continue
+            kmi=$(basename "$f" .ko | sed 's/.*-\([0-9][0-9.]*.*\)$/\1/')
+            mkdir -p "pkg/$kmi"
+            cp -f "$f" "pkg/$kmi/"
+          done
+          find pkg -name '*.ko' | sort
+          ( cd pkg && zip -r ../IceDriver-nongki-out.zip . )
+          ls -lh IceDriver-nongki-out.zip
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: IceDriver-nongki
+          path: |
+            IceDriver-nongki-out.zip
+            out/*/*.ko
+          retention-days: 30
