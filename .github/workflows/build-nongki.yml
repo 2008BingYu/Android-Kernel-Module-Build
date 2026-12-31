@@ -4,15 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       repo:
-        description: '内核源码仓库 URL'
+        description: '内核仓库'
         required: true
       ref:
-        description: '内核分支 / Tag / Commit'
+        description: '内核分支'
         required: true
-      defconfig:
-        description: 'defconfig 名（留空自动探测）'
-        required: false
-        default: ''
 
 jobs:
   build:
@@ -39,19 +35,10 @@ jobs:
             bc bison flex libssl-dev libelf-dev \
             rsync zip git curl python3 perl cpio kmod
 
-      - name: Build driver (Non-GKI)
-        env:
-          INPUT_REPO: ${{ github.event.inputs.repo }}
-          INPUT_REF: ${{ github.event.inputs.ref }}
-          INPUT_DEFCONFIG: ${{ github.event.inputs.defconfig }}
+      - name: Build driver
         run: |
-          set -euo pipefail
-          ARGS=(--repo "$INPUT_REPO" --ref "$INPUT_REF")
-          if [ -n "$INPUT_DEFCONFIG" ]; then
-            ARGS+=(--defconfig "$INPUT_DEFCONFIG")
-          fi
           chmod +x scripts/*.sh
-          bash -x scripts/build_nongki.sh "${ARGS[@]}" 2>&1 | tee build.log
+          scripts/build_nongki.sh "${{ github.event.inputs.repo }}" "${{ github.event.inputs.ref }}" 2>&1 | tee build.log
 
       - name: Verify artifacts
         run: |
@@ -61,26 +48,16 @@ jobs:
             exit 1
           fi
 
-      - name: Package
+      - name: Compute artifact name
+        id: art
         run: |
-          set -e
-          mkdir -p pkg
-          for f in out/*/*.ko; do
-            [ -f "$f" ] || continue
-            kmi=$(basename "$f" .ko | sed 's/.*-\([0-9][0-9.]*.*\)$/\1/')
-            mkdir -p "pkg/$kmi"
-            cp -f "$f" "pkg/$kmi/"
-          done
-          find pkg -name '*.ko' | sort
-          ( cd pkg && zip -r ../IceDriver-nongki-out.zip . )
-          ls -lh IceDriver-nongki-out.zip
+          ko=$(ls out/*/*.ko | head -1)
+          echo "name=$(basename "$ko" .ko)" >> "$GITHUB_OUTPUT"
 
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: IceDriver-nongki
-          path: |
-            IceDriver-nongki-out.zip
-            out/*/*.ko
+          name: ${{ steps.art.outputs.name }}
+          path: out/*/*.ko
           retention-days: 30
