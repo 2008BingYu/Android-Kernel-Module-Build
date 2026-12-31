@@ -97,6 +97,9 @@ build_one() {
     fi
     log_info "KDIR=$kdir"
 
+    local vcu_mk="$kdir/drivers/media/platform/mtk-vcu/Makefile"
+    [[ -f "$vcu_mk" ]] && sed -i 's|^obj-$(CONFIG_VIDEO_MEDIATEK_VCU) += mtk-vcu.o mtk_vcodec_mem.o$|obj-$(CONFIG_VIDEO_MEDIATEK_VCU) += mtk-vcu.o|' "$vcu_mk"
+
     local major minor sublevel
     major=$(grep -E '^VERSION[[:space:]]*=' "$kdir/Makefile" | head -n1 | sed 's/[^0-9]//g')
     minor=$(grep -E '^PATCHLEVEL[[:space:]]*=' "$kdir/Makefile" | head -n1 | sed 's/[^0-9]//g')
