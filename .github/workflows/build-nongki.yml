@@ -38,7 +38,7 @@ jobs:
       - name: Build driver
         run: |
           chmod +x scripts/*.sh
-          scripts/build_nongki.sh "${{ github.event.inputs.repo }}" "${{ github.event.inputs.ref }}" 2>&1 | tee build.log
+          scripts/build_nongki.sh "${{ github.event.inputs.repo }}" "${{ github.event.inputs.ref }}"
 
       - name: Verify artifacts
         run: |

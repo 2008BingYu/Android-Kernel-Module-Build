@@ -116,6 +116,17 @@ build_one() {
         defconfig="${defconfig##*/}"
         defconfig="${defconfig%_defconfig}"
     else
+        local token="${ref%%-*}"
+        local token_cfg
+        token_cfg=$(echo "$defconfig" | grep -E "/${token}.*_defconfig$" | head -n 1 || true)
+        if [[ -n "$token_cfg" ]]; then
+            defconfig="${token_cfg##*/}"
+            defconfig="${defconfig%_defconfig}"
+            log_info "defconfig: $defconfig"
+            defcount=1
+        fi
+    fi
+    if [[ "$defcount" -ne 1 ]]; then
         local referenced
         referenced=$(grep -rhoE '[A-Za-z0-9_.-]+_defconfig' \
             "$kdir"/build.config* "$src_dir"/build.config* "$src_dir"/*.sh "$src_dir"/scripts/*.sh \
