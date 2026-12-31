@@ -221,7 +221,7 @@ build_one() {
 
     if grep -q '^CONFIG_MODVERSIONS=y' "$out_dir/.config" 2>/dev/null; then
         log_step "$ref" "全量编译内核"
-        if ! make -C "$kdir" "${MAKE_ARGS[@]}" -j"$(nproc)"; then
+        if ! make -C "$kdir" "${MAKE_ARGS[@]}" vmlinux -j"$(nproc)"; then
             log_error "内核编译失败"
             BUILD_RESULTS+=("$ref: 内核编译失败")
             return 1
