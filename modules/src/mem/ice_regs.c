@@ -521,6 +521,18 @@ static ICE_NOCFI void ice_map_work_fn(struct work_struct *work)
     complete(&w->done);
 }
 
+static bool ice_task_exiting(pid_t pid, pid_t tid)
+{
+    struct task_struct *t = ice_get_task(pid, tid);
+    bool ex;
+
+    if (!t)
+        return true;
+    ex = READ_ONCE(t->exit_state) || (READ_ONCE(t->flags) & PF_EXITING);
+    put_task_struct(t);
+    return ex;
+}
+
 static int ice_do_map(struct mm_struct *mm, unsigned long len,
                       unsigned long prot, unsigned long *out)
 {
@@ -553,7 +565,9 @@ static int ice_do_map(struct mm_struct *mm, unsigned long len,
         return -EBUSY;
     }
 
-    wait_for_completion(&w->done);
+    if (!wait_for_completion_timeout(&w->done, msecs_to_jiffies(2000))) {
+        return -ETIMEDOUT;
+    }
     ret = w->ret;
     if (!ret)
         *out = w->addr;
@@ -620,7 +634,9 @@ static int ice_do_unmap(struct mm_struct *mm, unsigned long addr, unsigned long 
         return -EBUSY;
     }
 
-    wait_for_completion(&w->done);
+    if (!wait_for_completion_timeout(&w->done, msecs_to_jiffies(2000))) {
+        return -ETIMEDOUT;
+    }
     ret = w->ret;
     kfree(w);
     module_put(THIS_MODULE);
@@ -696,6 +712,7 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     int ret;
     bool is_syscall;
     bool listed = false;
+    bool skip_unmap = false;
 
     if (!ri || ri->pid <= 0 || !ri->pc)
         return -EINVAL;
@@ -758,30 +775,52 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     deadline = jiffies + msecs_to_jiffies(timeout);
     ret = -ETIMEDOUT;
 
-    if (g_park_kp_ok) {
-        long left;
+    if (ice_task_exiting(ri->pid, ri->tid)) {
+        if (listed) {
+            spin_lock_irq(&g_call_lock);
+            list_del(&ctx->node);
+            spin_unlock_irq(&g_call_lock);
+            listed = false;
+        }
+        ret = -ESRCH;
+        skip_unmap = true;
+        goto out_mm;
+    }
 
-        left = wait_for_completion_interruptible_timeout(&ctx->done,
-                                                         msecs_to_jiffies(timeout));
+    if (g_park_kp_ok) {
+        for (;;) {
+            long left;
+
+            left = wait_for_completion_interruptible_timeout(&ctx->done,
+                                                             msecs_to_jiffies(20));
+            if (left > 0) {
+                int k;
+                for (k = 0; k < 31; k++)
+                    ri->x[k] = ctx->regs.x[k];
+                memcpy(ri->v, ctx->regs.v, sizeof(ri->v));
+                ri->sp = ctx->regs.sp;
+                ri->pstate = ctx->regs.pstate;
+                ri->fpsr = ctx->regs.fpsr;
+                ri->fpcr = ctx->regs.fpcr;
+                ret = 0;
+                break;
+            }
+            if (left < 0) {
+                ret = -ERESTARTSYS;
+                break;
+            }
+            if (ice_task_exiting(ri->pid, ri->tid)) {
+                ret = -ESRCH;
+                break;
+            }
+            if (time_after_eq(jiffies, deadline)) {
+                ret = -ETIMEDOUT;
+                break;
+            }
+        }
         spin_lock_irq(&g_call_lock);
         list_del(&ctx->node);
         spin_unlock_irq(&g_call_lock);
-
-        if (left > 0) {
-            int k;
-            for (k = 0; k < 31; k++)
-                ri->x[k] = ctx->regs.x[k];
-            memcpy(ri->v, ctx->regs.v, sizeof(ri->v));
-            ri->sp = ctx->regs.sp;
-            ri->pstate = ctx->regs.pstate;
-            ri->fpsr = ctx->regs.fpsr;
-            ri->fpcr = ctx->regs.fpcr;
-            ret = 0;
-        } else if (left == 0) {
-            ret = -ETIMEDOUT;
-        } else {
-            ret = -ERESTARTSYS;
-        }
     } else {
         for (;;) {
             struct task_struct *t;
@@ -845,6 +884,12 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
         }
     }
 
+    if (ret == -ESRCH || ice_task_exiting(ri->pid, ri->tid)) {
+        ret = -ESRCH;
+        skip_unmap = true;
+        goto out_mm;
+    }
+
     ctx->saved.timeout_ms = 1000;
     {
         int rr = ice_regs_request_raw(&ctx->saved, true);
@@ -853,6 +898,8 @@ static ICE_NOCFI int ice_remote_call_internal(REGS_IO *ri)
     }
 
 out_unmap:
+    if (skip_unmap || ret == -ESRCH)
+        goto out_mm;
     {
         int ur = ice_do_unmap(mm, page, PAGE_SIZE);
         if (ret == 0 && ur)
