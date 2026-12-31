@@ -91,7 +91,11 @@ static struct mm_struct *ice_get_mm(pid_t pid)
 
 static ICE_NOCFI void ice_fpsimd_save(REGS_IO *ri, struct task_struct *t)
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0)
     struct user_fpsimd_state *st = &t->thread.uw.fpsimd_state;
+#else
+    struct user_fpsimd_state *st = &t->thread.fpsimd_state.user_fpsimd;
+#endif
 
     if (t == current && g_fpsimd_preserve)
         g_fpsimd_preserve();
@@ -103,7 +107,11 @@ static ICE_NOCFI void ice_fpsimd_save(REGS_IO *ri, struct task_struct *t)
 
 static ICE_NOCFI void ice_fpsimd_load(const REGS_IO *ri, struct task_struct *t)
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0)
     struct user_fpsimd_state *st = &t->thread.uw.fpsimd_state;
+#else
+    struct user_fpsimd_state *st = &t->thread.fpsimd_state.user_fpsimd;
+#endif
 
     if (t == current && g_fpsimd_preserve)
         g_fpsimd_preserve();
