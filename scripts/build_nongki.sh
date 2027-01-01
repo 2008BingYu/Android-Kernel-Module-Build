@@ -121,7 +121,10 @@ build_one() {
     else
         local token="${ref%%-*}"
         local token_cfg
-        token_cfg=$(echo "$defconfig" | grep -E "/${token}.*_defconfig$" | head -n 1 || true)
+        token_cfg=$(echo "$defconfig" | grep -E "/${token}(_user)?_defconfig$" | head -n 1 || true)
+        if [[ -z "$token_cfg" ]]; then
+            token_cfg=$(echo "$defconfig" | grep -E "/${token}.*_defconfig$" | grep -v '/.*debug.*_defconfig$' | head -n 1 || true)
+        fi
         if [[ -n "$token_cfg" ]]; then
             defconfig="${token_cfg##*/}"
             defconfig="${defconfig%_defconfig}"
@@ -167,7 +170,6 @@ build_one() {
         local ver="clang-r383902"
         [[ "${major:-0}.${minor:-0}" == "4.19" ]] && ver="clang-r416183b"
         local branch="android12-release"
-        [[ "$ver" == "clang-r416183b" ]] && branch="android14-release"
         local tools_dir="$KERNELS_ROOT/tools/$ver"
         if [[ ! -x "$tools_dir/bin/clang" ]]; then
             log_step "$ref" "下载 Clang"
@@ -214,6 +216,21 @@ build_one() {
         return 1
     fi
     make -C "$kdir" "${MAKE_ARGS[@]}" olddefconfig >/dev/null
+
+    local cfg="$out_dir/.config"
+    if [[ -f "$kdir/drivers/nfc/Makefile" ]] && grep -q ' /$' "$kdir/drivers/nfc/Makefile"; then
+        sed -i 's| /$||' "$kdir/drivers/nfc/Makefile"
+    fi
+    if [[ "${major:-0}.${minor:-0}" == "4.9" ]] && grep -q '^CONFIG_CC_STACKPROTECTOR_STRONG=y' "$cfg"; then
+        sed -i 's/^CONFIG_CC_STACKPROTECTOR_STRONG=y/# CONFIG_CC_STACKPROTECTOR_STRONG is not set/' "$cfg"
+        sed -i 's/^# CONFIG_CC_STACKPROTECTOR_NONE is not set/CONFIG_CC_STACKPROTECTOR_NONE=y/' "$cfg"
+    fi
+    local ts
+    for ts in TOUCHSCREEN_FTS TOUCHSCREEN_FTS8719 TOUCHSCREEN_FOCALTECH TOUCHSCREEN_FOCALTECH_3680; do
+        if grep -q "^CONFIG_${ts}=y" "$cfg"; then
+            sed -i "s/^CONFIG_${ts}=y/# CONFIG_${ts} is not set/" "$cfg"
+        fi
+    done
 
     log_step "$ref" "准备模块构建环境"
     if ! make -C "$kdir" "${MAKE_ARGS[@]}" modules_prepare -j"$(nproc)"; then
