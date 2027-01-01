@@ -99,14 +99,36 @@ build_one() {
 
     local vcu_mk="$kdir/drivers/media/platform/mtk-vcu/Makefile"
     [[ -f "$vcu_mk" ]] && sed -i 's|^obj-$(CONFIG_VIDEO_MEDIATEK_VCU) += mtk-vcu.o mtk_vcodec_mem.o$|obj-$(CONFIG_VIDEO_MEDIATEK_VCU) += mtk-vcu.o|' "$vcu_mk"
-    local mtk_mk="$kdir/drivers/misc/mediatek/Makefile"
-    [[ -f "$mtk_mk" ]] && sed -i 's/-Werror/-Wno-error/g' "$mtk_mk"
     local ufs_mk="$kdir/drivers/scsi/ufs/Makefile"
-    [[ -f "$ufs_mk" ]] && sed -i '/^obj-$(CONFIG_SCSI_UFSHCD) += ufshcd.o$/d' "$ufs_mk"
-    [[ -f "$kdir/Makefile" ]] && sed -i 's|-no-integrated-as|-no-integrated-as --prefix=/usr/bin/aarch64-linux-gnu-|' "$kdir/Makefile"
-    local mkbuild="$kdir/scripts/Makefile.build"
-    if [[ -f "$mkbuild" ]]; then
-        sed -i 's/$(if $(strip $(obj-y)),/$(if $(filter $(obj-y), $^),/' "$mkbuild"
+    if [[ -f "$ufs_mk" ]] && grep -q '^ufshcd-core-y' "$ufs_mk"; then
+        sed -i '/^obj-$(CONFIG_SCSI_UFSHCD) += ufshcd.o$/d' "$ufs_mk"
+    fi
+    local nfc_mk="$kdir/drivers/nfc/Makefile"
+    [[ -f "$nfc_mk" ]] && sed -i 's| /$||' "$nfc_mk"
+    find "$kdir" -path "$kdir/tools" -prune -o \( -name Makefile -o -name Kbuild \) -type f -print0 |
+        xargs -0 grep -lI -e '-Werror' 2>/dev/null | while IFS= read -r mk; do
+            sed -i 's/-Werror/-Wno-error/g' "$mk"
+        done
+    local crossbin="$KERNELS_ROOT/tools/crossbin"
+    mkdir -p "$crossbin"
+    ln -sf "$(command -v aarch64-linux-gnu-as)" "$crossbin/as"
+    ln -sf "$(command -v aarch64-linux-gnu-as)" "$crossbin/aarch64-linux-gnu-as"
+    if grep -q -- '--prefix=$(GCC_TOOLCHAIN_DIR)' "$kdir/Makefile"; then
+        sed -i "s|--prefix=\$(GCC_TOOLCHAIN_DIR)|--prefix=$crossbin/|" "$kdir/Makefile"
+    else
+        sed -i "s|-no-integrated-as|-no-integrated-as --prefix=$crossbin/|" "$kdir/Makefile"
+    fi
+    if [[ -d "$kdir/drivers/input/touchscreen" ]]; then
+        grep -rl 'include/firmware/' "$kdir/drivers/input/touchscreen" 2>/dev/null | while IFS= read -r f; do
+            local fdir
+            fdir=$(dirname "$f")
+            for rel in $(grep -o '"include/firmware/[^"]*\.i"' "$f" | tr -d '"' | sort -u); do
+                if [[ ! -f "$fdir/$rel" ]]; then
+                    mkdir -p "$fdir/$(dirname "$rel")"
+                    printf '0x00,\n' > "$fdir/$rel"
+                fi
+            done
+        done
     fi
 
     local major minor sublevel
@@ -199,12 +221,17 @@ build_one() {
     rm -rf "$out_dir"
     mkdir -p "$out_dir"
 
+    local ld_bin="$clang_dir/bin/ld.lld"
+    if [[ "${major:-0}.${minor:-0}" == "4.9" ]] && command -v aarch64-linux-gnu-ld >/dev/null 2>&1; then
+        ld_bin=$(command -v aarch64-linux-gnu-ld)
+    fi
+
     local MAKE_ARGS=(
         ARCH=arm64
         SUBARCH=arm64
         CROSS_COMPILE=aarch64-linux-gnu-
         CC="$clang_dir/bin/clang"
-        LD="$clang_dir/bin/ld.lld"
+        LD="$ld_bin"
         AR="$clang_dir/bin/llvm-ar"
         NM="$clang_dir/bin/llvm-nm"
         OBJCOPY="$clang_dir/bin/llvm-objcopy"
@@ -228,26 +255,22 @@ build_one() {
     make -C "$kdir" "${MAKE_ARGS[@]}" olddefconfig >/dev/null
 
     local cfg="$out_dir/.config"
-    if [[ -f "$kdir/drivers/nfc/Makefile" ]] && grep -q ' /$' "$kdir/drivers/nfc/Makefile"; then
-        sed -i 's| /$||' "$kdir/drivers/nfc/Makefile"
-    fi
     if [[ "${major:-0}.${minor:-0}" == "4.9" ]] && grep -q '^CONFIG_CC_STACKPROTECTOR_STRONG=y' "$cfg"; then
         sed -i 's/^CONFIG_CC_STACKPROTECTOR_STRONG=y/# CONFIG_CC_STACKPROTECTOR_STRONG is not set/' "$cfg"
         sed -i 's/^# CONFIG_CC_STACKPROTECTOR_NONE is not set/CONFIG_CC_STACKPROTECTOR_NONE=y/' "$cfg"
     fi
-    local ts
-    for ts in TOUCHSCREEN_FTS TOUCHSCREEN_FTS8719 TOUCHSCREEN_FOCALTECH TOUCHSCREEN_FOCALTECH_3680; do
-        if grep -q "^CONFIG_${ts}=y" "$cfg"; then
-            sed -i "s/^CONFIG_${ts}=y/# CONFIG_${ts} is not set/" "$cfg"
-        fi
+    local sym
+    for sym in IPA3 GSI GSI_REGISTER_VERSION_2; do
+        sed -i "s/^CONFIG_${sym}=y/# CONFIG_${sym} is not set/" "$cfg"
     done
-    if grep -q '^CONFIG_DRM=y' "$cfg" && ! grep -q '^CONFIG_DRM_MSM=y' "$cfg" &&
-        grep -q 'dsi_display_get_disp_param' "$kdir/drivers/gpu/drm/drm_sysfs.c" 2>/dev/null; then
-        sed -i 's/^CONFIG_DRM=y/# CONFIG_DRM is not set/' "$cfg"
+    if grep -q 'dsi_display_get_disp_param' "$kdir/drivers/gpu/drm/drm_sysfs.c" 2>/dev/null; then
+        if grep -q '^# CONFIG_DRM_MSM is not set' "$cfg"; then
+            sed -i 's/^# CONFIG_DRM_MSM is not set/CONFIG_DRM_MSM=y/' "$cfg"
+        elif ! grep -q '^CONFIG_DRM_MSM=y' "$cfg"; then
+            echo 'CONFIG_DRM_MSM=y' >> "$cfg"
+        fi
     fi
-    if grep -q '^CONFIG_IPA3=y' "$cfg"; then
-        sed -i 's/^CONFIG_IPA3=y/# CONFIG_IPA3 is not set/' "$cfg"
-    fi
+    make -C "$kdir" "${MAKE_ARGS[@]}" olddefconfig >/dev/null
 
     log_step "$ref" "准备模块构建环境"
     if ! make -C "$kdir" "${MAKE_ARGS[@]}" modules_prepare -j"$(nproc)"; then
