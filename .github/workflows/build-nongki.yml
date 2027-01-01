@@ -5,36 +5,35 @@ on:
     inputs:
       repo:
         description: '内核仓库'
-        required: false
+        required: true
         default: 'https://github.com/MiCode/Xiaomi_Kernel_OpenSource'
       ref:
-        description: '内核分支（留空则编译默认 12 个分支）'
-        required: false
-        default: ''
-
-env:
-  DEFAULT_REFS: chopin-r-oss cezanne-r-oss dipper-q-oss begonia-q-oss sweet-r-oss ares-r-oss cannon-r-oss picasso-q-oss alioth-r-oss munch-s-oss earth-s-oss ruby-s-oss
+        description: '内核分支'
+        required: true
+        default: 'chopin-r-oss cezanne-r-oss dipper-q-oss begonia-q-oss sweet-r-oss ares-r-oss cannon-r-oss picasso-q-oss alioth-r-oss munch-s-oss earth-s-oss ruby-s-oss'
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.m.outputs.matrix }}
+      matrix: ${{ steps.set.outputs.matrix }}
     steps:
       - name: Build matrix
-        id: m
+        id: set
         run: |
-          ref="${{ github.event.inputs.ref }}"
-          if [ -n "$ref" ]; then
-            refs="$ref"
-          else
-            refs="$DEFAULT_REFS"
+          K="$(echo "${{ github.event.inputs.ref }}" | tr -s ' ')"
+          if [ -z "${K// /}" ]; then
+            echo "::error::ref 不能为空"
+            exit 1
           fi
-          list=""
-          for r in $refs; do
-            list="${list}\"${r}\","
+          echo "内核分支: $K"
+          JSON="["
+          for v in $K; do
+            [ "$JSON" = "[" ] || JSON="$JSON,"
+            JSON="$JSON\"$v\""
           done
-          echo "matrix={\"ref\":[${list%,}]}" >> "$GITHUB_OUTPUT"
+          JSON="$JSON]"
+          echo "matrix=$JSON" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -42,7 +41,8 @@ jobs:
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+      matrix:
+        ref: ${{ fromJson(needs.prepare.outputs.matrix) }}
 
     steps:
       - name: Checkout repo
