@@ -1,9 +1,12 @@
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/sched.h>
+#include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
 #include <linux/sched/task.h>
 #include <linux/sched/task_stack.h>
 #include <linux/sched/mm.h>
+#endif
 #include <linux/mman.h>
 #include <linux/workqueue.h>
 #include <linux/slab.h>

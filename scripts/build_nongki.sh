@@ -105,6 +105,8 @@ build_one() {
     fi
     local nfc_mk="$kdir/drivers/nfc/Makefile"
     [[ -f "$nfc_mk" ]] && sed -i 's| /$||' "$nfc_mk"
+    local gsi_c="$kdir/drivers/platform/msm/gsi/gsi.c"
+    [[ -f "$gsi_c" ]] && sed -i '/^EXPORT_SYMBOL(gsi_write_channel_scratch);$/d' "$gsi_c"
     find "$kdir" -path "$kdir/tools" -prune -o \( -name Makefile -o -name Kbuild \) -type f -print0 |
         xargs -0 grep -lI -e '-Werror' 2>/dev/null | while IFS= read -r mk; do
             sed -i 's/-Werror/-Wno-error/g' "$mk"
@@ -259,16 +261,15 @@ build_one() {
         sed -i 's/^CONFIG_CC_STACKPROTECTOR_STRONG=y/# CONFIG_CC_STACKPROTECTOR_STRONG is not set/' "$cfg"
         sed -i 's/^# CONFIG_CC_STACKPROTECTOR_NONE is not set/CONFIG_CC_STACKPROTECTOR_NONE=y/' "$cfg"
     fi
-    local sym
-    for sym in IPA3 GSI GSI_REGISTER_VERSION_2; do
-        sed -i "s/^CONFIG_${sym}=y/# CONFIG_${sym} is not set/" "$cfg"
-    done
+    if [[ "${major:-0}.${minor:-0}" == "4.9" ]]; then
+        local sym
+        for sym in IPA3 GSI GSI_REGISTER_VERSION_2; do
+            sed -i "s/^CONFIG_${sym}=y/# CONFIG_${sym} is not set/" "$cfg"
+        done
+    fi
     if grep -q 'dsi_display_get_disp_param' "$kdir/drivers/gpu/drm/drm_sysfs.c" 2>/dev/null; then
-        if grep -q '^# CONFIG_DRM_MSM is not set' "$cfg"; then
-            sed -i 's/^# CONFIG_DRM_MSM is not set/CONFIG_DRM_MSM=y/' "$cfg"
-        elif ! grep -q '^CONFIG_DRM_MSM=y' "$cfg"; then
-            echo 'CONFIG_DRM_MSM=y' >> "$cfg"
-        fi
+        sed -i 's/^CONFIG_DRM=y/# CONFIG_DRM is not set/' "$cfg"
+        sed -i 's/^CONFIG_TOUCHSCREEN_SYNAPTICS_TCM=y/# CONFIG_TOUCHSCREEN_SYNAPTICS_TCM is not set/' "$cfg"
     fi
     make -C "$kdir" "${MAKE_ARGS[@]}" olddefconfig >/dev/null
 
