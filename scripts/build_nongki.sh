@@ -106,7 +106,12 @@ build_one() {
     local nfc_mk="$kdir/drivers/nfc/Makefile"
     [[ -f "$nfc_mk" ]] && sed -i 's| /$||' "$nfc_mk"
     local gsi_c="$kdir/drivers/platform/msm/gsi/gsi.c"
-    [[ -f "$gsi_c" ]] && sed -i '/^EXPORT_SYMBOL(gsi_write_channel_scratch);$/d' "$gsi_c"
+    if [[ -f "$gsi_c" ]]; then
+        local gsym
+        for gsym in gsi_write_evt_ring_scratch gsi_get_evt_ring_cfg gsi_set_evt_ring_cfg gsi_write_channel_scratch3_reg gsi_write_channel_scratch2_reg gsi_write_channel_scratch gsi_write_wdi3_channel_scratch2_reg gsi_read_channel_scratch gsi_read_wdi3_channel_scratch2_reg gsi_update_mhi_channel_scratch gsi_get_channel_cfg gsi_set_channel_cfg; do
+            sed -i "/^EXPORT_SYMBOL(${gsym});$/d" "$gsi_c"
+        done
+    fi
     find "$kdir" -path "$kdir/tools" -prune -o \( -name Makefile -o -name Kbuild \) -type f -print0 |
         xargs -0 grep -lI -e '-Werror' 2>/dev/null | while IFS= read -r mk; do
             sed -i 's/-Werror/-Wno-error/g' "$mk"
@@ -267,7 +272,8 @@ build_one() {
             sed -i "s/^CONFIG_${sym}=y/# CONFIG_${sym} is not set/" "$cfg"
         done
     fi
-    if grep -q 'dsi_display_get_disp_param' "$kdir/drivers/gpu/drm/drm_sysfs.c" 2>/dev/null; then
+    if grep -q 'dsi_display_get_disp_param' "$kdir/drivers/gpu/drm/drm_sysfs.c" 2>/dev/null &&
+        [[ ! -d "$kdir/techpack/display/msm" ]]; then
         sed -i 's/^CONFIG_DRM=y/# CONFIG_DRM is not set/' "$cfg"
         sed -i 's/^CONFIG_TOUCHSCREEN_SYNAPTICS_TCM=y/# CONFIG_TOUCHSCREEN_SYNAPTICS_TCM is not set/' "$cfg"
     fi
