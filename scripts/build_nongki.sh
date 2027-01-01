@@ -108,7 +108,7 @@ build_one() {
     find "$kdir" -path "$kdir/tools" -prune -o \( -name Makefile -o -name Kbuild \) -type f -print0 |
         xargs -0 grep -lI -e '-Werror' 2>/dev/null | while IFS= read -r mk; do
             sed -i 's/-Werror/-Wno-error/g' "$mk"
-        done
+        done || true
     local crossbin="$KERNELS_ROOT/tools/crossbin"
     mkdir -p "$crossbin"
     ln -sf "$(command -v aarch64-linux-gnu-as)" "$crossbin/as"
@@ -128,7 +128,7 @@ build_one() {
                     printf '0x00,\n' > "$fdir/$rel"
                 fi
             done
-        done
+        done || true
     fi
 
     local major minor sublevel
