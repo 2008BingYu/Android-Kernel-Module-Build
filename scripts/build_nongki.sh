@@ -106,11 +106,9 @@ build_one() {
     local nfc_mk="$kdir/drivers/nfc/Makefile"
     [[ -f "$nfc_mk" ]] && sed -i 's| /$||' "$nfc_mk"
     local gsi_c="$kdir/drivers/platform/msm/gsi/gsi.c"
-    if [[ -f "$gsi_c" ]]; then
-        local gsym
-        for gsym in gsi_write_evt_ring_scratch gsi_get_evt_ring_cfg gsi_set_evt_ring_cfg gsi_write_channel_scratch3_reg gsi_write_channel_scratch2_reg gsi_write_channel_scratch gsi_write_wdi3_channel_scratch2_reg gsi_read_channel_scratch gsi_read_wdi3_channel_scratch2_reg gsi_update_mhi_channel_scratch gsi_get_channel_cfg gsi_set_channel_cfg; do
-            sed -i "/^EXPORT_SYMBOL(${gsym});$/d" "$gsi_c"
-        done
+    [[ -f "$gsi_c" ]] && sed -i '/^EXPORT_SYMBOL/d' "$gsi_c"
+    if grep -q 'stpcpy' "$kdir/drivers/tty/tty_io.c" 2>/dev/null && ! grep -q 'stpcpy' "$kdir/lib/string.c" 2>/dev/null; then
+        printf '\nchar *stpcpy(char *dest, const char *src)\n{\n\tchar *p;\n\tfor (p = dest; (*p++ = *src++) != 0;)\n\t\t;\n\treturn p - 1;\n}\n' >> "$kdir/lib/string.c"
     fi
     find "$kdir" -path "$kdir/tools" -prune -o \( -name Makefile -o -name Kbuild \) -type f -print0 |
         xargs -0 grep -lI -e '-Werror' 2>/dev/null | while IFS= read -r mk; do
