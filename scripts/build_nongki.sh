@@ -107,6 +107,11 @@ build_one() {
     [[ -f "$nfc_mk" ]] && sed -i 's| /$||' "$nfc_mk"
     local gsi_c="$kdir/drivers/platform/msm/gsi/gsi.c"
     [[ -f "$gsi_c" ]] && sed -i '/^EXPORT_SYMBOL/d' "$gsi_c"
+    local vlds="$kdir/arch/arm64/kernel/vmlinux.lds.S"
+    if [[ -f "$vlds" ]] && grep -q 'RTIC_BSS' "$vlds"; then
+        sed -i '/^	\.bss : {/,/^	}/d' "$vlds"
+        sed -i 's/^#define __rticdata  __attribute__((section(".bss.rtic")))$/#define __rticdata/' "$kdir/include/linux/init.h"
+    fi
     if ! grep -q 'stpcpy' "$kdir/lib/string.c" 2>/dev/null && ! grep -rq 'stpcpy' "$kdir/arch/arm64" 2>/dev/null; then
         printf '\nchar *stpcpy(char *dest, const char *src)\n{\n\tchar *p;\n\tfor (p = dest; (*p++ = *src++) != 0;)\n\t\t;\n\treturn p - 1;\n}\n' >> "$kdir/lib/string.c"
     fi
