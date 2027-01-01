@@ -5,15 +5,44 @@ on:
     inputs:
       repo:
         description: '内核仓库'
-        required: true
+        required: false
+        default: 'https://github.com/MiCode/Xiaomi_Kernel_OpenSource'
       ref:
-        description: '内核分支'
-        required: true
+        description: '内核分支（留空则编译默认 12 个分支）'
+        required: false
+        default: ''
+
+env:
+  DEFAULT_REFS: chopin-r-oss cezanne-r-oss dipper-q-oss begonia-q-oss sweet-r-oss ares-r-oss cannon-r-oss picasso-q-oss alioth-r-oss munch-s-oss earth-s-oss ruby-s-oss
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - name: Build matrix
+        id: m
+        run: |
+          ref="${{ github.event.inputs.ref }}"
+          if [ -n "$ref" ]; then
+            refs="$ref"
+          else
+            refs="$DEFAULT_REFS"
+          fi
+          list=""
+          for r in $refs; do
+            list="${list}\"${r}\","
+          done
+          echo "matrix={\"ref\":[${list%,}]}" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
 
     steps:
       - name: Checkout repo
@@ -38,7 +67,7 @@ jobs:
       - name: Build driver
         run: |
           chmod +x scripts/*.sh
-          scripts/build_nongki.sh "${{ github.event.inputs.repo }}" "${{ github.event.inputs.ref }}"
+          scripts/build_nongki.sh "${{ github.event.inputs.repo }}" "${{ matrix.ref }}"
 
       - name: Verify artifacts
         run: |
