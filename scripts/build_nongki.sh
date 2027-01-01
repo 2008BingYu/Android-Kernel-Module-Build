@@ -99,6 +99,15 @@ build_one() {
 
     local vcu_mk="$kdir/drivers/media/platform/mtk-vcu/Makefile"
     [[ -f "$vcu_mk" ]] && sed -i 's|^obj-$(CONFIG_VIDEO_MEDIATEK_VCU) += mtk-vcu.o mtk_vcodec_mem.o$|obj-$(CONFIG_VIDEO_MEDIATEK_VCU) += mtk-vcu.o|' "$vcu_mk"
+    local mtk_mk="$kdir/drivers/misc/mediatek/Makefile"
+    [[ -f "$mtk_mk" ]] && sed -i 's/-Werror/-Wno-error/g' "$mtk_mk"
+    local ufs_mk="$kdir/drivers/scsi/ufs/Makefile"
+    [[ -f "$ufs_mk" ]] && sed -i '/^obj-$(CONFIG_SCSI_UFSHCD) += ufshcd.o$/d' "$ufs_mk"
+    [[ -f "$kdir/Makefile" ]] && sed -i '/-no-integrated-as/d' "$kdir/Makefile"
+    local mkbuild="$kdir/scripts/Makefile.build"
+    if [[ -f "$mkbuild" ]]; then
+        sed -i 's/$(if $(strip $(obj-y)),/$(if $(filter $(obj-y), $^),/' "$mkbuild"
+    fi
 
     local major minor sublevel
     major=$(grep -E '^VERSION[[:space:]]*=' "$kdir/Makefile" | head -n1 | sed 's/[^0-9]//g')
@@ -206,6 +215,7 @@ build_one() {
         HOSTCXX="$clang_dir/bin/clang++"
         HOSTLD="$clang_dir/bin/ld.lld"
         HOSTAR="$clang_dir/bin/llvm-ar"
+        HOSTCFLAGS="-fcommon"
         O="$out_dir"
     )
 
@@ -231,6 +241,13 @@ build_one() {
             sed -i "s/^CONFIG_${ts}=y/# CONFIG_${ts} is not set/" "$cfg"
         fi
     done
+    if grep -q '^CONFIG_DRM=y' "$cfg" && ! grep -q '^CONFIG_DRM_MSM=y' "$cfg" &&
+        grep -q 'dsi_display_get_disp_param' "$kdir/drivers/gpu/drm/drm_sysfs.c" 2>/dev/null; then
+        sed -i 's/^CONFIG_DRM=y/# CONFIG_DRM is not set/' "$cfg"
+    fi
+    if grep -q '^CONFIG_IPA3=y' "$cfg"; then
+        sed -i 's/^CONFIG_IPA3=y/# CONFIG_IPA3 is not set/' "$cfg"
+    fi
 
     log_step "$ref" "准备模块构建环境"
     if ! make -C "$kdir" "${MAKE_ARGS[@]}" modules_prepare -j"$(nproc)"; then
