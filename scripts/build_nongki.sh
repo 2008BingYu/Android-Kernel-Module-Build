@@ -103,7 +103,7 @@ build_one() {
     [[ -f "$mtk_mk" ]] && sed -i 's/-Werror/-Wno-error/g' "$mtk_mk"
     local ufs_mk="$kdir/drivers/scsi/ufs/Makefile"
     [[ -f "$ufs_mk" ]] && sed -i '/^obj-$(CONFIG_SCSI_UFSHCD) += ufshcd.o$/d' "$ufs_mk"
-    [[ -f "$kdir/Makefile" ]] && sed -i '/-no-integrated-as/d' "$kdir/Makefile"
+    [[ -f "$kdir/Makefile" ]] && sed -i 's|-no-integrated-as|-no-integrated-as --prefix=/usr/bin/aarch64-linux-gnu-|' "$kdir/Makefile"
     local mkbuild="$kdir/scripts/Makefile.build"
     if [[ -f "$mkbuild" ]]; then
         sed -i 's/$(if $(strip $(obj-y)),/$(if $(filter $(obj-y), $^),/' "$mkbuild"
