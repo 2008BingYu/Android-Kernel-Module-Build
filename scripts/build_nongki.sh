@@ -287,9 +287,23 @@ build_one() {
     if grep -q '^CONFIG_MODVERSIONS=y' "$out_dir/.config" 2>/dev/null; then
         log_step "$ref" "全量编译内核"
         if ! make -C "$kdir" "${MAKE_ARGS[@]}" vmlinux -j"$(nproc)"; then
-            log_error "内核编译失败"
-            BUILD_RESULTS+=("$ref: 内核编译失败")
-            return 1
+            local gnu_ld
+            gnu_ld=$(command -v aarch64-linux-gnu-ld 2>/dev/null || true)
+            if [[ -z "$gnu_ld" ]]; then
+                log_error "内核编译失败"
+                BUILD_RESULTS+=("$ref: 内核编译失败")
+                return 1
+            fi
+            local i
+            for i in "${!MAKE_ARGS[@]}"; do
+                [[ "${MAKE_ARGS[$i]}" == LD=* ]] && MAKE_ARGS[$i]="LD=$gnu_ld"
+            done
+            rm -f "$out_dir/vmlinux.o" "$out_dir"/.tmp_vmlinux* "$out_dir/vmlinux" 2>/dev/null || true
+            if ! make -C "$kdir" "${MAKE_ARGS[@]}" vmlinux -j"$(nproc)"; then
+                log_error "内核编译失败"
+                BUILD_RESULTS+=("$ref: 内核编译失败")
+                return 1
+            fi
         fi
     fi
 
