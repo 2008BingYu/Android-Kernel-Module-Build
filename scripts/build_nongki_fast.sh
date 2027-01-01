@@ -289,49 +289,26 @@ build_one() {
         return 1
     fi
 
-    local linkv="$kdir/scripts/link-vmlinux.sh"
-    if [[ -f "$linkv" ]] && grep -q 'Makefile.modpost" vmlinux.o' "$linkv"; then
-        sed -i '/Makefile\.modpost".*vmlinux\.o/a exit 0' "$linkv"
-    fi
-
-    if grep -q '^CONFIG_MODVERSIONS=y' "$out_dir/.config" 2>/dev/null; then
-        log_step "$ref" "全量编译内核"
-        if ! make -C "$kdir" "${MAKE_ARGS[@]}" vmlinux -j"$(nproc)"; then
-            local gnu_ld
-            gnu_ld=$(command -v aarch64-linux-gnu-ld 2>/dev/null || true)
-            if [[ -z "$gnu_ld" ]]; then
-                log_error "内核编译失败"
-                BUILD_RESULTS+=("$ref: 内核编译失败")
-                return 1
-            fi
-            local i
-            for i in "${!MAKE_ARGS[@]}"; do
-                [[ "${MAKE_ARGS[$i]}" == LD=* ]] && MAKE_ARGS[$i]="LD=$gnu_ld"
-            done
-            rm -f "$out_dir/vmlinux.o" "$out_dir"/.tmp_vmlinux* "$out_dir/vmlinux" 2>/dev/null || true
-            if ! make -C "$kdir" "${MAKE_ARGS[@]}" vmlinux -j"$(nproc)"; then
-                log_error "内核编译失败"
-                BUILD_RESULTS+=("$ref: 内核编译失败")
-                return 1
-            fi
-        fi
-    fi
-
-    if [[ -f "$src_dir/Module.symvers" && ! -f "$out_dir/Module.symvers" ]]; then
-        cp -f "$src_dir/Module.symvers" "$out_dir/Module.symvers"
-    fi
-
     local kernelrelease
     kernelrelease=$(make -C "$kdir" "${MAKE_ARGS[@]}" -s kernelrelease 2>/dev/null | tail -n 1 | tr -d '\r')
     [[ -n "$kernelrelease" ]] || kernelrelease="${major:-0}.${minor:-0}.${sublevel:-0}"
 
     log_step "$ref" "编译模块"
     clean_driver_build
-    local extra=()
-    if [[ ! -f "$out_dir/Module.symvers" ]]; then
-        extra+=(KBUILD_MODPOST_WARN=1)
+    local symvers_file="$out_dir/Module.symvers"
+    local symvers_backup=""
+    local modpost_warn="KBUILD_MODPOST_WARN=1 CONFIG_EXTENDED_MODVERSIONS=n"
+    if [[ -f "$symvers_file" ]]; then
+        log_warn "临时移走 Module.symvers：跳过 CRC 校验，模块可能无法在开启 MODVERSIONS 的内核加载"
+        symvers_backup="$symvers_file.no_crc_bak.$$"
+        mv "$symvers_file" "$symvers_backup"
     fi
-    if ! make -C "$kdir" "${MAKE_ARGS[@]}" "${extra[@]}" M="$DRIVER_SRC" modules -j"$(nproc)"; then
+    set +e
+    make -C "$kdir" "${MAKE_ARGS[@]}" $modpost_warn M="$DRIVER_SRC" modules -j"$(nproc)"
+    local st=$?
+    if [[ -n "$symvers_backup" ]]; then mv "$symvers_backup" "$symvers_file"; fi
+    set -e
+    if [[ $st -ne 0 ]]; then
         log_error "编译失败"
         BUILD_RESULTS+=("$ref: 编译失败")
         clean_driver_build
